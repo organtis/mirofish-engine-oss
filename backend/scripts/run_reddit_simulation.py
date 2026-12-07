@@ -47,6 +47,26 @@ else:
         load_dotenv(_backend_env)
 
 
+# Mirai app fork, 2026-11-19: count this run's LLM tokens. The runner passes the
+# run id in MIROFISH_USAGE_RUN; without it nothing is recorded.
+# Loaded by file path: importing the app package would set up the server's logger (a
+# second rotating handler on its log file) in this process.
+import importlib.util as _usage_importlib  # noqa: E402
+_usage_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_usage", os.path.join(_backend_dir, "app", "utils", "usage.py"))
+_usage = _usage_importlib.module_from_spec(_usage_spec)
+_usage_spec.loader.exec_module(_usage)
+_usage.install_from_env()
+# Mirai app fork, 2026-11-24: an LLM quota error ends the run (exit code 1) and is
+# recorded for the server (MIROFISH_QUOTA_MARKER), instead of every agent failing its
+# turn quietly until the last round. Loaded by file path, like the usage recorder.
+_quota_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_provider_quota", os.path.join(_backend_dir, "app", "utils", "provider_quota.py"))
+_provider_quota = _usage_importlib.module_from_spec(_quota_spec)
+_quota_spec.loader.exec_module(_provider_quota)
+_provider_quota.install_subprocess_watch_from_env()
+
+
 import re
 
 
@@ -94,7 +114,12 @@ def setup_oasis_logging(log_dir: str):
             except OSError:
                 pass
     
-    formatter = UnicodeFormatter("%(levelname)s - %(asctime)s - %(name)s - %(message)s")
+    # Mirai app fork, 2026-11-27: lines show the run id from the environment
+    # (app/utils/usage.py, install_log_run_id), "-" when none.
+    formatter = UnicodeFormatter(
+        "%(levelname)s - %(asctime)s - [run=%(run_id)s] %(name)s - %(message)s",
+        defaults={"run_id": "-"},
+    )
     
     loggers_config = {
         "social.agent": os.path.join(log_dir, "social.agent.log"),
@@ -129,6 +154,23 @@ except ImportError as e:
     print(f"错误: 缺少依赖 {e}")
     print("请先安装: pip install oasis-ai camel-ai")
     sys.exit(1)
+
+
+# Mirai app fork, 2026-11-20: bound each agent's memory (app/services/agent_memory.py,
+# AGENT_MEMORY_WINDOW). Loaded by file path, like the usage recorder.
+_memory_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_agent_memory", os.path.join(_backend_dir, "app", "services", "agent_memory.py"))
+_agent_memory = _usage_importlib.module_from_spec(_memory_spec)
+_memory_spec.loader.exec_module(_agent_memory)
+
+# Mirai app fork, 2026-11-20: bound the feed observation (app/services/feed_cap.py,
+# FEED_MAX_COMMENTS_PER_POST): at most N newest comments per post, compact JSON.
+_feed_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_feed_cap", os.path.join(_backend_dir, "app", "services", "feed_cap.py"))
+_feed_cap = _usage_importlib.module_from_spec(_feed_spec)
+_feed_spec.loader.exec_module(_feed_cap)
+_feed_limit = _feed_cap.install_from_env()
+print(f"Feed: {_feed_limit or 'all'} comments per post")
 
 
 # IPC相关常量
@@ -443,7 +485,8 @@ class RedditSimulationRunner:
         # 优先从 .env 读取配置
         llm_api_key = os.environ.get("LLM_API_KEY", "")
         llm_base_url = os.environ.get("LLM_BASE_URL", "")
-        llm_model = os.environ.get("LLM_MODEL_NAME", "")
+        # Mirai app fork, 2026-11-16: agent turns use the agent model when set.
+        llm_model = os.environ.get("LLM_AGENT_MODEL_NAME") or os.environ.get("LLM_MODEL_NAME", "")
         
         # 如果 .env 中没有，则使用 config 作为备用
         if not llm_model:
@@ -545,7 +588,7 @@ class RedditSimulationRunner:
             if total_rounds < original_rounds:
                 print(f"\n轮数已截断: {original_rounds} -> {total_rounds} (max_rounds={max_rounds})")
         
-        print(f"\n模拟参数:")
+        print("\n模拟参数:")
         print(f"  - 总模拟时长: {total_hours}小时")
         print(f"  - 每轮时间: {minutes_per_round}分钟")
         print(f"  - 总轮数: {total_rounds}")
@@ -567,6 +610,10 @@ class RedditSimulationRunner:
             model=model,
             available_actions=self.AVAILABLE_ACTIONS,
         )
+        # Mirai app fork, 2026-11-20: keep every agent's prompt bounded (agent_memory.py).
+        _window = _agent_memory.agent_memory_window()
+        _agent_memory.cap_agent_memory(self.agent_graph, _window)
+        print(f"agent memory window: {f'{_window} messages' if _window else 'off'}")
         
         db_path = self._get_db_path()
         if os.path.exists(db_path):
@@ -651,7 +698,7 @@ class RedditSimulationRunner:
                       f"- elapsed: {elapsed:.1f}s")
         
         total_elapsed = (datetime.now() - start_time).total_seconds()
-        print(f"\n模拟循环完成!")
+        print("\n模拟循环完成!")
         print(f"  - 总耗时: {total_elapsed:.1f}秒")
         print(f"  - 数据库: {db_path}")
         

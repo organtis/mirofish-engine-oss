@@ -14,6 +14,7 @@ from zep_cloud import BatchAddItem, EntityEdgeSourceTarget, NotFoundError
 
 from ..config import Config
 from ..models.task import TaskManager, TaskStatus
+from ..utils.provider_quota import quota_code  # Mirai app fork, 2026-11-24
 from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
 from ..utils.ontology import (
     MAX_ONTOLOGY_TYPES,
@@ -24,11 +25,16 @@ from ..utils.ontology import (
 from ..utils.zep import (
     ZEP_INGESTION_WAIT_TIMEOUT_SECONDS,
     call_zep_read_with_retry,
+    batch_item_sizes,  # Mirai app fork, 2026-11-27
     get_zep_client,
     is_retryable_zep_error,
 )
 from .text_processor import TextProcessor
 from ..utils.locale import t, get_locale, set_locale
+from ..utils.logger import get_logger
+from ..utils.usage import bind_context, record_zep  # Mirai app fork, 2026-11-19; record_zep 2026-11-27
+
+logger = get_logger('mirofish.graph_builder')
 
 
 @dataclass
@@ -110,7 +116,7 @@ class GraphBuilderService:
 
         # 在后台线程中执行构建
         thread = threading.Thread(
-            target=self._build_graph_worker,
+            target=bind_context(self._build_graph_worker),  # Mirai app fork, 2026-11-19: keeps the usage scope
             args=(task_id, text, ontology, graph_name, chunk_size, chunk_overlap, batch_size, current_locale)
         )
         thread.daemon = True
@@ -211,9 +217,10 @@ class GraphBuilderService:
             })
             
         except Exception as e:
-            import traceback
-            error_msg = f"{str(e)}\n{traceback.format_exc()}"
-            self.task_manager.fail_task(task_id, error_msg)
+            # Mirai app fork, 2026-11-16: the task keeps the message only; the traceback is logged.
+            logger.exception("graph build failed")
+            # Mirai app fork, 2026-11-24: error_code LLM_QUOTA / GRAPH_QUOTA, else unset.
+            self.task_manager.fail_task(task_id, str(e), error_code=quota_code(e))
     
     def create_graph(
         self,
@@ -411,6 +418,7 @@ class GraphBuilderService:
         batch_size: int = 350,
         progress_callback: Optional[Callable] = None,
         batch_created_callback: Optional[Callable[[str | None, str], None]] = None,
+        chunk_metadata: Optional[List[Dict[str, Any]]] = None,
     ) -> BatchSubmission:
         """Submit document chunks through Zep's current Batch API.
 
@@ -423,6 +431,9 @@ class GraphBuilderService:
         if not graph_id:
             raise ValueError("graph_id is required")
         self.validate_batch_chunks(chunks, batch_size=batch_size)
+        # Mirai app fork, 2026-11-16: per-chunk provenance (source number, url, date).
+        if chunk_metadata is not None and len(chunk_metadata) != len(chunks):
+            raise ValueError("chunk_metadata must have one entry per chunk")
 
         total_chunks = len(chunks)
         operation_id = self.build_operation_id(graph_id, chunks)
@@ -455,6 +466,9 @@ class GraphBuilderService:
             batch_created_callback(batch_id, operation_id)
 
         episode_uuids: List[str] = []
+        # Mirai app fork, 2026-11-27: sizes of the items Zep confirmed, recorded as
+        # per-run usage once the batch is processed (a draft that never runs is not billed).
+        accepted_sizes: List[int] = []
         for i in range(0, total_chunks, batch_size):
             batch_chunks = chunks[i:i + batch_size]
             batch_num = i // batch_size + 1
@@ -473,13 +487,18 @@ class GraphBuilderService:
                     graph_id=graph_id,
                     data=chunk,
                     data_type="text",
-                    source_description="MiroFish source document chunk",
+                    source_description=(
+                        f"MiroFish research source {chunk_metadata[i + offset]['source_number']}"
+                        if chunk_metadata
+                        else "MiroFish source document chunk"
+                    ),
                     metadata={
                         "mirofish_operation_id": operation_id,
                         "chunk_index": i + offset,
                         "chunk_sha256": hashlib.sha256(
                             chunk.encode("utf-8")
                         ).hexdigest(),
+                        **(chunk_metadata[i + offset] if chunk_metadata else {}),
                     },
                 )
                 for offset, chunk in enumerate(batch_chunks)
@@ -541,9 +560,12 @@ class GraphBuilderService:
                 episode_uuid = getattr(item, "episode_uuid", None)
                 if episode_uuid:
                     episode_uuids.append(episode_uuid)
+            accepted_sizes.extend(batch_item_sizes(items))  # Mirai app fork, 2026-11-27
 
+        processed = True  # Mirai app fork, 2026-11-27
         try:
-            self.client.batch.process(batch_id=batch_id)
+            started = self.client.batch.process(batch_id=batch_id)
+            processed = getattr(started, "status", None) != "invalid"
         except Exception as error:
             # A process response can be lost after the server accepted it.
             # Reconcile with a safe GET instead of issuing a second POST.
@@ -555,6 +577,9 @@ class GraphBuilderService:
                 raise RuntimeError(
                     f"Zep batch {batch_id} processing is unconfirmed"
                 ) from error
+            processed = getattr(summary, "status", None) != "invalid"
+        if processed:
+            record_zep("episode", accepted_sizes)  # Mirai app fork, 2026-11-27; never raises
 
         return BatchSubmission(
             batch_id=batch_id,
@@ -691,6 +716,10 @@ class GraphBuilderService:
             items,
             key=lambda item: getattr(item, "sequence_index", 0) or 0,
         )
+        # Mirai app fork: the episode -> source map pairs these uuids with the
+        # chunks by position, so it is trusted only when every item carries its own index.
+        indexes = [getattr(item, "sequence_index", None) for item in ordered_items]
+        self.last_batch_order_verified = indexes == list(range(len(ordered_items)))
         episode_uuids: List[str] = []
         for item in ordered_items:
             item_status = getattr(item, "status", None)
@@ -797,7 +826,12 @@ class GraphBuilderService:
             entity_types=list(entity_types)
         )
     
-    def get_graph_data(self, graph_id: str) -> Dict[str, Any]:
+    def get_graph_data(
+        self,
+        graph_id: str,
+        max_nodes: Optional[int] = None,
+        max_edges: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
         获取完整图谱数据（包含详细信息）
         
@@ -807,8 +841,8 @@ class GraphBuilderService:
         Returns:
             包含nodes和edges的字典，包括时间信息、属性等详细数据
         """
-        nodes = fetch_all_nodes(self.client, graph_id)
-        edges = fetch_all_edges(self.client, graph_id)
+        nodes = fetch_all_nodes(self.client, graph_id, max_items=max_nodes)
+        edges = fetch_all_edges(self.client, graph_id, max_items=max_edges)
 
         # 创建节点映射用于获取节点名称
         node_map = {}

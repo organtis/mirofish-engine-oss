@@ -58,3 +58,7 @@ backend/uploads/
 
 # Docker 数据
 data/
+
+# Mirai app fork, 2026-11-24: OASIS caches sentence-transformers models in a
+# cwd-relative ./models folder; never commit or ship that cache.
+backend/models/

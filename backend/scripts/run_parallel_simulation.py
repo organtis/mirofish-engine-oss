@@ -68,11 +68,9 @@ import argparse
 import asyncio
 import json
 import logging
-import multiprocessing
 import random
 import signal
 import sqlite3
-import warnings
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -101,6 +99,26 @@ else:
     if os.path.exists(_backend_env):
         load_dotenv(_backend_env)
         print(f"已加载环境配置: {_backend_env}")
+
+
+# Mirai app fork, 2026-11-19: count this run's LLM tokens. The runner passes the
+# run id in MIROFISH_USAGE_RUN; without it nothing is recorded.
+# Loaded by file path: importing the app package would set up the server's logger (a
+# second rotating handler on its log file) in this process.
+import importlib.util as _usage_importlib  # noqa: E402
+_usage_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_usage", os.path.join(_backend_dir, "app", "utils", "usage.py"))
+_usage = _usage_importlib.module_from_spec(_usage_spec)
+_usage_spec.loader.exec_module(_usage)
+_usage.install_from_env()
+# Mirai app fork, 2026-11-24: an LLM quota error ends the run (exit code 1) and is
+# recorded for the server (MIROFISH_QUOTA_MARKER), instead of every agent failing its
+# turn quietly until the last round. Loaded by file path, like the usage recorder.
+_quota_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_provider_quota", os.path.join(_backend_dir, "app", "utils", "provider_quota.py"))
+_provider_quota = _usage_importlib.module_from_spec(_quota_spec)
+_quota_spec.loader.exec_module(_provider_quota)
+_provider_quota.install_subprocess_watch_from_env()
 
 
 class MaxTokensWarningFilter(logging.Filter):
@@ -172,6 +190,23 @@ except ImportError as e:
     print(f"错误: 缺少依赖 {e}")
     print("请先安装: pip install oasis-ai camel-ai")
     sys.exit(1)
+
+
+# Mirai app fork, 2026-11-20: bound each agent's memory (app/services/agent_memory.py,
+# AGENT_MEMORY_WINDOW). Loaded by file path, like the usage recorder.
+_memory_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_agent_memory", os.path.join(_backend_dir, "app", "services", "agent_memory.py"))
+_agent_memory = _usage_importlib.module_from_spec(_memory_spec)
+_memory_spec.loader.exec_module(_agent_memory)
+
+# Mirai app fork, 2026-11-20: bound the feed observation (app/services/feed_cap.py,
+# FEED_MAX_COMMENTS_PER_POST): at most N newest comments per post, compact JSON.
+_feed_spec = _usage_importlib.spec_from_file_location(
+    "mirofish_feed_cap", os.path.join(_backend_dir, "app", "services", "feed_cap.py"))
+_feed_cap = _usage_importlib.module_from_spec(_feed_spec)
+_feed_spec.loader.exec_module(_feed_cap)
+_feed_limit = _feed_cap.install_from_env()
+print(f"Feed: {_feed_limit or 'all'} comments per post")
 
 
 # Twitter可用动作（不包含INTERVIEW，INTERVIEW只能通过ManualAction手动触发）
@@ -647,10 +682,31 @@ def get_agent_names_from_config(config: Dict[str, Any]) -> Dict[int, str]:
     
     for agent_config in agent_configs:
         agent_id = agent_config.get("agent_id")
-        entity_name = agent_config.get("entity_name", f"Agent_{agent_id}")
+        # Mirai app fork, 2026-11-27: the agent's handle ("northbridge462"), so the
+        # action log credits posts to the simulated agent, not to the real entity it is
+        # modelled on. display_name is the earlier invented name, in configs written before.
+        name = agent_config.get("handle") or agent_config.get("display_name") or f"Agent_{agent_id}"
         if agent_id is not None:
-            agent_names[agent_id] = entity_name
+            agent_names[agent_id] = name
     
+    return agent_names
+
+
+def _handle_from_db(user_name: Any) -> str:
+    """Mirai app fork, 2026-11-27: an OASIS user's name for the action log. The user
+    table's `user_name` is the agent's handle; its `name` is the real entity's name, which
+    OASIS needs in the agent's prompt but which never names an agent in the log."""
+    return str(user_name or "").strip()
+
+
+def add_missing_agent_names(agent_names: Dict[int, str], agent_graph) -> Dict[int, str]:
+    """Mirai app fork, 2026-11-27: names agents missing from the config by their OASIS
+    handle (user_info.user_name), else Agent_<id>; never by the real entity's name."""
+    for agent_id, agent in agent_graph.get_agents():
+        if agent_id not in agent_names:
+            user_info = getattr(agent, "user_info", None)
+            handle = _handle_from_db(getattr(user_info, "user_name", None))
+            agent_names[agent_id] = handle or f"Agent_{agent_id}"
     return agent_names
 
 
@@ -744,6 +800,32 @@ def fetch_new_actions_from_db(
         print(f"读取数据库动作失败: {e}")
     
     return actions, new_last_rowid
+
+
+def log_opening_posts(
+    db_path: str,
+    agent_names: Dict[int, str],
+    action_logger: Optional["PlatformActionLogger"],
+) -> Tuple[int, int]:
+    """Logs the opening posts as round 0 from the platform database and returns
+    (actions logged, rowid read up to).
+
+    Mirai app fork, 2026-12-06: upstream logged the opening posts by hand and kept
+    reading the database from rowid 0, so the first round with active agents read the same
+    rows again and logged every opening post a second time under that round. Reading them
+    from the database once, and starting the rounds after them, records each one once.
+    """
+    actions, last_rowid = fetch_new_actions_from_db(db_path, 0, agent_names)
+    if action_logger:
+        for action_data in actions:
+            action_logger.log_action(
+                round_num=0,
+                agent_id=action_data['agent_id'],
+                agent_name=action_data['agent_name'],
+                action_type=action_data['action_type'],
+                action_args=action_data['action_args']
+            )
+    return len(actions), last_rowid
 
 
 def _enrich_action_context(
@@ -889,10 +971,12 @@ def _get_post_info(
                 author_name = agent_names[agent_id]
             elif user_id:
                 # 从 user 表获取名称
-                cursor.execute("SELECT name, user_name FROM user WHERE user_id = ?", (user_id,))
+                # Mirai app fork, 2026-11-27: the handle (user_name), never `name`,
+                # which holds the real entity's name for OASIS.
+                cursor.execute("SELECT user_name FROM user WHERE user_id = ?", (user_id,))
                 user_row = cursor.fetchone()
                 if user_row:
-                    author_name = user_row[0] or user_row[1] or ''
+                    author_name = _handle_from_db(user_row[0])
             
             return {'content': content, 'author_name': author_name}
     except Exception:
@@ -918,18 +1002,18 @@ def _get_user_name(
     """
     try:
         cursor.execute("""
-            SELECT agent_id, name, user_name FROM user WHERE user_id = ?
+            SELECT agent_id, user_name FROM user WHERE user_id = ?
         """, (user_id,))
         row = cursor.fetchone()
         if row:
             agent_id = row[0]
-            name = row[1]
-            user_name = row[2]
+            user_name = row[1]
             
             # 优先使用 agent_names 中的名称
             if agent_id is not None and agent_id in agent_names:
                 return agent_names[agent_id]
-            return name or user_name or ''
+            # Mirai app fork, 2026-11-27: the handle, never the real `name`.
+            return _handle_from_db(user_name)
     except Exception:
         pass
     return None
@@ -970,10 +1054,12 @@ def _get_comment_info(
                 author_name = agent_names[agent_id]
             elif user_id:
                 # 从 user 表获取名称
-                cursor.execute("SELECT name, user_name FROM user WHERE user_id = ?", (user_id,))
+                # Mirai app fork, 2026-11-27: the handle (user_name), never `name`,
+                # which holds the real entity's name for OASIS.
+                cursor.execute("SELECT user_name FROM user WHERE user_id = ?", (user_id,))
                 user_row = cursor.fetchone()
                 if user_row:
-                    author_name = user_row[0] or user_row[1] or ''
+                    author_name = _handle_from_db(user_row[0])
             
             return {'content': content, 'author_name': author_name}
     except Exception:
@@ -1006,13 +1092,19 @@ def create_model(config: Dict[str, Any], use_boost: bool = False):
         # 使用加速配置
         llm_api_key = boost_api_key
         llm_base_url = boost_base_url
-        llm_model = boost_model or os.environ.get("LLM_MODEL_NAME", "")
+        # Mirai app fork, 2026-11-16: fall back to the agent model, not the main one.
+        llm_model = (
+            boost_model
+            or os.environ.get("LLM_AGENT_MODEL_NAME")
+            or os.environ.get("LLM_MODEL_NAME", "")
+        )
         config_label = "[加速LLM]"
     else:
         # 使用通用配置
         llm_api_key = os.environ.get("LLM_API_KEY", "")
         llm_base_url = os.environ.get("LLM_BASE_URL", "")
-        llm_model = os.environ.get("LLM_MODEL_NAME", "")
+        # Mirai app fork, 2026-11-16: agent turns use the agent model when set.
+        llm_model = os.environ.get("LLM_AGENT_MODEL_NAME") or os.environ.get("LLM_MODEL_NAME", "")
         config_label = "[通用LLM]"
     
     # 如果 .env 中没有模型名，则使用 config 作为备用
@@ -1140,21 +1232,27 @@ async def run_twitter_simulation(
         model=model,
         available_actions=TWITTER_ACTIONS,
     )
+    # Mirai app fork, 2026-11-20: keep every agent's prompt bounded (agent_memory.py).
+    _window = _agent_memory.agent_memory_window()
+    _agent_memory.cap_agent_memory(result.agent_graph, _window)
+    log_info(f"agent memory window: {f'{_window} messages' if _window else 'off'}")
     
     # 从配置文件获取 Agent 真实名称映射（使用 entity_name 而非默认的 Agent_X）
     agent_names = get_agent_names_from_config(config)
     # 如果配置中没有某个 agent，则使用 OASIS 的默认名称
-    for agent_id, agent in result.agent_graph.get_agents():
-        if agent_id not in agent_names:
-            agent_names[agent_id] = getattr(agent, 'name', f'Agent_{agent_id}')
+    add_missing_agent_names(agent_names, result.agent_graph)  # Mirai app fork, 2026-11-27
     
     db_path = os.path.join(simulation_dir, "twitter_simulation.db")
     if os.path.exists(db_path):
         os.remove(db_path)
     
+    # Mirai app fork: OASIS_TWITTER_RECSYS can pick a lighter feed ranker
+    # (app/services/oasis_platforms.py).
+    from app.services.oasis_platforms import twitter_platform
+
     result.env = oasis.make(
         agent_graph=result.agent_graph,
-        platform=oasis.DefaultPlatformType.TWITTER,
+        platform=twitter_platform(db_path),
         database_path=db_path,
         semaphore=30,  # 限制最大并发 LLM 请求数，防止 API 过载
     )
@@ -1188,23 +1286,16 @@ async def run_twitter_simulation(
                     action_type=ActionType.CREATE_POST,
                     action_args={"content": content}
                 )
-                
-                if action_logger:
-                    action_logger.log_action(
-                        round_num=0,
-                        agent_id=agent_id,
-                        agent_name=agent_names.get(agent_id, f"Agent_{agent_id}"),
-                        action_type="CREATE_POST",
-                        action_args={"content": content}
-                    )
-                    total_actions += 1
-                    initial_action_count += 1
             except Exception:
                 pass
         
         if initial_actions:
             await result.env.step(initial_actions)
             log_info(f"已发布 {len(initial_actions)} 条初始帖子")
+            # Mirai app fork, 2026-12-06: the opening posts are logged from the
+            # database, once, and the rounds read on from after them (log_opening_posts).
+            initial_action_count, last_rowid = log_opening_posts(db_path, agent_names, action_logger)
+            total_actions += initial_action_count
     
     # 记录 round 0 结束
     if action_logger:
@@ -1331,13 +1422,15 @@ async def run_reddit_simulation(
         model=model,
         available_actions=REDDIT_ACTIONS,
     )
+    # Mirai app fork, 2026-11-20: keep every agent's prompt bounded (agent_memory.py).
+    _window = _agent_memory.agent_memory_window()
+    _agent_memory.cap_agent_memory(result.agent_graph, _window)
+    log_info(f"agent memory window: {f'{_window} messages' if _window else 'off'}")
     
     # 从配置文件获取 Agent 真实名称映射（使用 entity_name 而非默认的 Agent_X）
     agent_names = get_agent_names_from_config(config)
     # 如果配置中没有某个 agent，则使用 OASIS 的默认名称
-    for agent_id, agent in result.agent_graph.get_agents():
-        if agent_id not in agent_names:
-            agent_names[agent_id] = getattr(agent, 'name', f'Agent_{agent_id}')
+    add_missing_agent_names(agent_names, result.agent_graph)  # Mirai app fork, 2026-11-27
     
     db_path = os.path.join(simulation_dir, "reddit_simulation.db")
     if os.path.exists(db_path):
@@ -1387,23 +1480,16 @@ async def run_reddit_simulation(
                         action_type=ActionType.CREATE_POST,
                         action_args={"content": content}
                     )
-                
-                if action_logger:
-                    action_logger.log_action(
-                        round_num=0,
-                        agent_id=agent_id,
-                        agent_name=agent_names.get(agent_id, f"Agent_{agent_id}"),
-                        action_type="CREATE_POST",
-                        action_args={"content": content}
-                    )
-                    total_actions += 1
-                    initial_action_count += 1
             except Exception:
                 pass
         
         if initial_actions:
             await result.env.step(initial_actions)
             log_info(f"已发布 {len(initial_actions)} 条初始帖子")
+            # Mirai app fork, 2026-12-06: the opening posts are logged from the
+            # database, once, and the rounds read on from after them (log_opening_posts).
+            initial_action_count, last_rowid = log_opening_posts(db_path, agent_names, action_logger)
+            total_actions += initial_action_count
     
     # 记录 round 0 结束
     if action_logger:
@@ -1554,7 +1640,7 @@ async def main():
     minutes_per_round = time_config.get('minutes_per_round', 30)
     config_total_rounds = (total_hours * 60) // minutes_per_round
     
-    log_manager.info(f"模拟参数:")
+    log_manager.info("模拟参数:")
     log_manager.info(f"  - 总模拟时长: {total_hours}小时")
     log_manager.info(f"  - 每轮时间: {minutes_per_round}分钟")
     log_manager.info(f"  - 配置总轮数: {config_total_rounds}")
@@ -1565,9 +1651,9 @@ async def main():
     log_manager.info(f"  - Agent数量: {len(config.get('agent_configs', []))}")
     
     log_manager.info("日志结构:")
-    log_manager.info(f"  - 主日志: simulation.log")
-    log_manager.info(f"  - Twitter动作: twitter/actions.jsonl")
-    log_manager.info(f"  - Reddit动作: reddit/actions.jsonl")
+    log_manager.info("  - 主日志: simulation.log")
+    log_manager.info("  - Twitter动作: twitter/actions.jsonl")
+    log_manager.info("  - Reddit动作: reddit/actions.jsonl")
     log_manager.info("=" * 60)
     
     start_time = datetime.now()
@@ -1642,8 +1728,8 @@ async def main():
         log_manager.info("[Reddit] 环境已关闭")
     
     log_manager.info("=" * 60)
-    log_manager.info(f"全部完成!")
-    log_manager.info(f"日志文件:")
+    log_manager.info("全部完成!")
+    log_manager.info("日志文件:")
     log_manager.info(f"  - {os.path.join(simulation_dir, 'simulation.log')}")
     log_manager.info(f"  - {os.path.join(simulation_dir, 'twitter', 'actions.jsonl')}")
     log_manager.info(f"  - {os.path.join(simulation_dir, 'reddit', 'actions.jsonl')}")

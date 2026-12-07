@@ -100,3 +100,57 @@ def test_zero_entities_persists_failed_state_and_raises(tmp_path, monkeypatch):
     assert persisted["config_generated"] is False
     assert persisted["config_reasoning"] == ""
     assert "没有找到符合条件的实体" in persisted["error"]
+
+
+def test_entity_count_is_saved_before_personas_are_generated(tmp_path, monkeypatch):
+    """Mirai app fork, 2026-11-25: the realtime profiles endpoint reads total_expected
+    from state.json while personas are generated, so the count must be on disk by then."""
+
+    class Entity:
+        def __init__(self, uuid):
+            self.uuid = uuid
+
+        def get_entity_type(self):
+            return "Person"
+
+    class TwoReader:
+        def filter_defined_entities(self, **kwargs):
+            return FilteredEntities(
+                entities=[Entity("a"), Entity("b")],
+                entity_types={"Person"},
+                total_count=2,
+                filtered_count=2,
+            )
+
+    seen = {}
+
+    class RecordingGenerator:
+        def __init__(self, **kwargs):
+            # What is on disk when persona generation starts.
+            seen["state"] = json.loads(
+                (tmp_path / "sim_count" / "state.json").read_text(encoding="utf-8")
+            )
+            raise RuntimeError("stop after recording")
+
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(simulation_manager_module, "ZepEntityReader", TwoReader)
+    monkeypatch.setattr(simulation_manager_module, "OasisProfileGenerator", RecordingGenerator)
+
+    manager = SimulationManager()
+    state = SimulationState(
+        simulation_id="sim_count",
+        project_id="project",
+        graph_id="graph",
+        status=SimulationStatus.CREATED,
+    )
+    manager._save_simulation_state(state)
+
+    with pytest.raises(RuntimeError, match="stop after recording"):
+        manager.prepare_simulation(
+            simulation_id=state.simulation_id,
+            simulation_requirement="requirement",
+            document_text="document",
+        )
+
+    assert seen["state"]["entities_count"] == 2
+    assert seen["state"]["status"] == "preparing"

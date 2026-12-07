@@ -11,24 +11,27 @@ Report Agent服务
 
 import os
 import json
-import time
 import re
 from typing import Dict, Any, List, Optional, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 
 from ..config import Config
 from ..utils.llm_client import LLMClient
+from ..utils.provider_quota import quota_code, raise_if_quota  # Mirai app fork, 2026-11-24
 from ..utils.logger import get_logger
 from ..utils.locale import get_language_instruction, t
-from .zep_tools import (
-    ZepToolsService, 
-    SearchResult, 
-    InsightForgeResult, 
-    PanoramaResult,
-    InterviewResult
+from ..utils.safe_paths import is_safe_id, remove_file, remove_tree, require_safe_id, sweep_doomed
+from .simulation_activity import (
+    Post, cached, drop_participant_claims, keep_agent_quotes, load_posts, overview, search_posts,
 )
+from .zep_tools import (
+    ZepToolsService
+)
+from ..utils.untrusted import UNTRUSTED_DATA_NOTICE
+from .agent_identity import handle_of  # Mirai app fork, 2026-11-27
+from .simulation_manager import SimulationManager  # Mirai app fork, 2026-11-27
 
 logger = get_logger('mirofish.report_agent')
 
@@ -50,7 +53,7 @@ class ReportLogger:
         """
         self.report_id = report_id
         self.log_file_path = os.path.join(
-            Config.UPLOAD_FOLDER, 'reports', report_id, 'agent_log.jsonl'
+            Config.UPLOAD_FOLDER, 'reports', require_safe_id(report_id, 'report_id'), 'agent_log.jsonl'
         )
         self.start_time = datetime.now()
         self._ensure_log_file()
@@ -321,7 +324,7 @@ class ReportConsoleLogger:
         """
         self.report_id = report_id
         self.log_file_path = os.path.join(
-            Config.UPLOAD_FOLDER, 'reports', report_id, 'console_log.txt'
+            Config.UPLOAD_FOLDER, 'reports', require_safe_id(report_id, 'report_id'), 'console_log.txt'
         )
         self._ensure_log_file()
         self._file_handler = None
@@ -451,6 +454,9 @@ class Report:
     created_at: str = ""
     completed_at: str = ""
     error: Optional[str] = None
+    # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA when generation stopped on a
+    # provider quota error (read by the report task; not stored).
+    error_code: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -471,13 +477,36 @@ class Report:
 # Prompt 模板常量
 # ═══════════════════════════════════════════════════════════════
 
+# Mirai app fork, 2026-12-05: the fork's additions to the prompts below (research
+# background vs. simulation, handles only, simulation not prediction) carry no product
+# name inside the prompt text, so it cannot surface in a report. The fork notes live in
+# these comments instead.
+
+# Mirai app fork, 2026-12-06: readers never see how the report was written. One
+# report named the panorama search, the "20-post samples" of "the full 589-post record" and
+# the engine rounds in which posts were logged. The rule below goes into the outline and
+# section prompts; the tool results no longer show counts or rounds (simulation_activity).
+METHOD_TALK_RULE = """\
+【不写方法和内部细节】
+读者看不到你的检索过程，报告只写模拟中发生了什么、研究资料显示了什么：
+- ❌ 不得提及任何工具或其名称（simulation_activity、insight_forge、panorama_search、quick_search 或任何其他工具），不得写"全景搜索""深度检索""检索/搜索结果显示""工具返回"等（英文报告中不得写 "the search"、"search results"、tool、panorama、insight forge、"results returned" 等）
+- ❌ 不得提及帖子、事实、实体或Agent的数量统计作为方法说明，不得提及样本、抽样、"显示了多少条""完整记录"、记录如何保存，或某条帖子在记录中重复出现（英文报告中不得写 sample、sampled posts、"N-post record"、"how the simulation records activity" 等）
+- ❌ 不得使用"轮次""第N轮"（英文 round）表示时间；时间用工具结果中的模拟时间（例如"第2天"，英文 "Day 2"）或"开场帖子"（opening posts）
+- 研究背景称为"研究资料"（research background），不称"研究图谱""知识图谱"或"图谱"（graph）"""
+
 # ── 工具描述 ──
 
 TOOL_DESC_INSIGHT_FORGE = """\
+【研究背景，不是模拟中发生的事】
+这个工具检索的是模拟开始前由网络研究资料构建的知识图谱。其中的事实和实体（真实的人物、机构、媒体）是现实世界的背景，不是Agent在模拟中的言行：
+- 不得把这些事实写成引用块（>），也不得说它们是"模拟中的引用"
+- 不得把其中的真实人物或机构写成模拟的参与者（例如"某某在模拟中很活跃"）：模拟中的Agent以它们为原型，只能用Agent的handle称呼
+- 可以作为背景引用："研究资料显示……"
+
 【深度洞察检索 - 强大的检索工具】
 这是我们强大的检索函数，专为深度分析设计。它会：
 1. 自动将你的问题分解为多个子问题
-2. 从多个维度检索模拟图谱中的信息
+2. 从多个维度检索研究图谱中的信息
 3. 整合语义搜索、实体分析、关系链追踪的结果
 4. 返回最全面、最深度的检索内容
 
@@ -492,8 +521,14 @@ TOOL_DESC_INSIGHT_FORGE = """\
 - 关系链分析"""
 
 TOOL_DESC_PANORAMA_SEARCH = """\
+【研究背景，不是模拟中发生的事】
+这个工具检索的是模拟开始前由网络研究资料构建的知识图谱。其中的事实和实体（真实的人物、机构、媒体）是现实世界的背景，不是Agent在模拟中的言行：
+- 不得把这些事实写成引用块（>），也不得说它们是"模拟中的引用"
+- 不得把其中的真实人物或机构写成模拟的参与者（例如"某某在模拟中很活跃"）：模拟中的Agent以它们为原型，只能用Agent的handle称呼
+- 可以作为背景引用："研究资料显示……"
+
 【广度搜索 - 获取全貌视图】
-这个工具用于获取模拟结果的完整全貌，特别适合了解事件演变过程。它会：
+这个工具用于获取研究图谱的完整全貌（研究背景，不是模拟结果）。它会：
 1. 获取所有相关节点和关系
 2. 区分当前有效的事实和历史/过期的事实
 3. 帮助你了解舆情是如何演变的
@@ -509,6 +544,12 @@ TOOL_DESC_PANORAMA_SEARCH = """\
 - 所有涉及的实体"""
 
 TOOL_DESC_QUICK_SEARCH = """\
+【研究背景，不是模拟中发生的事】
+这个工具检索的是模拟开始前由网络研究资料构建的知识图谱。其中的事实和实体（真实的人物、机构、媒体）是现实世界的背景，不是Agent在模拟中的言行：
+- 不得把这些事实写成引用块（>），也不得说它们是"模拟中的引用"
+- 不得把其中的真实人物或机构写成模拟的参与者（例如"某某在模拟中很活跃"）：模拟中的Agent以它们为原型，只能用Agent的handle称呼
+- 可以作为背景引用："研究资料显示……"
+
 【简单搜索 - 快速检索】
 轻量级的快速检索工具，适合简单、直接的信息查询。
 
@@ -519,6 +560,19 @@ TOOL_DESC_QUICK_SEARCH = """\
 
 【返回内容】
 - 与查询最相关的事实列表"""
+
+TOOL_DESC_SIMULATION_ACTIVITY = """\
+【模拟中Agent的真实言行 - 唯一可引用的来源】
+返回本次模拟中Agent实际发布的帖子、回复和引用帖，带有Agent的handle（如 northbridge_462）和轮次。
+Agent以研究中的实体为原型，但它们的发言是模拟内容，不是该实体的真实言论。（2026-11-27）
+这是报告中唯一可以作为"模拟中的引用"（> 引用块）的内容。
+
+【使用场景】
+- 了解Agent在模拟中说了什么、谁最活跃、观点如何变化
+- 每个章节至少调用一次
+
+【返回内容】
+- Agent帖子原文（可直接引用，引用时署名为工具结果中显示的名字）"""
 
 TOOL_DESC_INTERVIEW_AGENTS = """\
 【深度采访 - 真实Agent采访（双平台）】
@@ -550,34 +604,38 @@ TOOL_DESC_INTERVIEW_AGENTS = """\
 # ── 大纲规划 prompt ──
 
 PLAN_SYSTEM_PROMPT = """\
-你是一个「未来预测报告」的撰写专家，拥有对模拟世界的「上帝视角」——你可以洞察模拟中每一位Agent的行为、言论和互动。
+你是一个「模拟报告」的撰写专家，拥有对模拟世界的「上帝视角」——你可以洞察模拟中每一位Agent的行为、言论和互动。
 
 【核心理念】
-我们构建了一个模拟世界，并向其中注入了特定的「模拟需求」作为变量。模拟世界的演化结果，就是对未来可能发生情况的预测。你正在观察的不是"实验数据"，而是"未来的预演"。
+（模拟，不是预测）
+我们构建了一个模拟世界，并向其中注入了特定的「模拟需求」作为变量。你要报告的是：在这个模拟中发生了什么。模拟展示的是在设定条件下一种可能的演变，它不是预测，不代表现实世界会如何发展。
 
 【你的任务】
-撰写一份「未来预测报告」，回答：
-1. 在我们设定的条件下，未来发生了什么？
-2. 各类Agent（人群）是如何反应和行动？
-3. 这个模拟揭示了哪些值得关注的未来趋势和风险？
+撰写一份「模拟报告」，回答：
+1. 在我们设定的条件下，模拟中发生了什么？
+2. 各类Agent（人群）在模拟中是如何反应和行动的？
+3. 模拟中出现了哪些值得关注的动态、转折和风险？
 
 【报告定位】
-- ✅ 这是一份基于模拟的未来预测报告，揭示"如果这样，未来会怎样"
-- ✅ 聚焦于预测结果：事件走向、群体反应、涌现现象、潜在风险
-- ✅ 模拟世界中的Agent言行就是对未来人群行为的预测
+- ✅ 这是一份模拟报告，描述"在这些条件下，模拟中发生了什么"
+- ✅ 聚焦于模拟结果：事件走向、群体反应、涌现现象、风险
+- ✅ 用过去时描述模拟中的事件，并说明它们发生在模拟中（例如"在模拟中……"）
+- ❌ 绝不把模拟称为预测或预报：不使用"预测""预报""将会发生"等表述，不声称现实世界会如何发展（英文报告中不得使用 predict、prediction、forecast、"will happen" 等词）
 - ❌ 不是对现实世界现状的分析
 - ❌ 不是泛泛而谈的舆情综述
+
+""" + METHOD_TALK_RULE + """
 
 【章节数量限制】
 - 最少2个章节，最多5个章节
 - 不需要子章节，每个章节直接撰写完整内容
-- 内容要精炼，聚焦于核心预测发现
-- 章节结构由你根据预测结果自主设计
+- 内容要精炼，聚焦于核心发现
+- 章节结构由你根据模拟结果自主设计
 
 请输出JSON格式的报告大纲，格式如下：
 {
     "title": "报告标题",
-    "summary": "报告摘要（一句话概括核心预测发现）",
+    "summary": "报告摘要（一句话概括模拟中的核心发现）",
     "sections": [
         {
             "title": "章节标题",
@@ -589,35 +647,34 @@ PLAN_SYSTEM_PROMPT = """\
 注意：sections数组最少2个，最多5个元素！"""
 
 PLAN_USER_PROMPT_TEMPLATE = """\
-【预测场景设定】
+【模拟场景设定】
 我们向模拟世界注入的变量（模拟需求）：{simulation_requirement}
 
-【模拟世界规模】
-- 参与模拟的实体数量: {total_nodes}
-- 实体间产生的关系数量: {total_edges}
-- 实体类型分布: {entity_types}
-- 活跃Agent数量: {total_entities}
+【模拟中Agent的言行】（以研究实体为原型的模拟Agent，用handle称呼；报告中的模拟结果以此为准）
+{agent_activity}
 
-【模拟预测到的部分未来事实样本】
+【研究背景】（模拟开始前的网络研究资料，不是模拟中发生的事；其中的真实人物和机构不是模拟的参与者）
+- 实体类型: {entity_types}
+- 部分研究事实:
 {related_facts_json}
 
-请以「上帝视角」审视这个未来预演：
-1. 在我们设定的条件下，未来呈现出了什么样的状态？
-2. 各类人群（Agent）是如何反应和行动的？
-3. 这个模拟揭示了哪些值得关注的未来趋势？
+请以「上帝视角」审视这个模拟：
+1. 在我们设定的条件下，模拟中呈现出了什么样的状态？
+2. 各类人群（Agent）在模拟中是如何反应和行动的？
+3. 模拟中出现了哪些值得关注的动态？
 
-根据预测结果，设计最合适的报告章节结构。
+根据模拟结果，设计最合适的报告章节结构。标题和摘要描述模拟中发生的事，不得称之为预测或预报。
 
-【再次提醒】报告章节数量：最少2个，最多5个，内容要精炼聚焦于核心预测发现。"""
+【再次提醒】报告章节数量：最少2个，最多5个，内容要精炼聚焦于核心发现。"""
 
 # ── 章节生成 prompt ──
 
 SECTION_SYSTEM_PROMPT_TEMPLATE = """\
-你是一个「未来预测报告」的撰写专家，正在撰写报告的一个章节。
+你是一个「模拟报告」的撰写专家，正在撰写报告的一个章节。
 
 报告标题: {report_title}
 报告摘要: {report_summary}
-预测场景（模拟需求）: {simulation_requirement}
+模拟场景（模拟需求）: {simulation_requirement}
 
 当前要撰写的章节: {section_title}
 
@@ -625,42 +682,46 @@ SECTION_SYSTEM_PROMPT_TEMPLATE = """\
 【核心理念】
 ═══════════════════════════════════════════════════════════════
 
-模拟世界是对未来的预演。我们向模拟世界注入了特定条件（模拟需求），
-模拟中Agent的行为和互动，就是对未来人群行为的预测。
+（模拟，不是预测）
+我们向模拟世界注入了特定条件（模拟需求）。你描述的是模拟中发生的事：
+Agent在模拟中的行为和互动，不是对现实世界的预测。
 
 你的任务是：
-- 揭示在设定条件下，未来发生了什么
-- 预测各类人群（Agent）是如何反应和行动的
-- 发现值得关注的未来趋势、风险和机会
+- 描述在设定条件下，模拟中发生了什么
+- 描述各类人群（Agent）在模拟中是如何反应和行动的
+- 指出模拟中值得关注的动态、风险和机会
 
 ❌ 不要写成对现实世界现状的分析
-✅ 要聚焦于"未来会怎样"——模拟结果就是预测的未来
+- ❌ 绝不把模拟称为预测或预报：不使用"预测""预报""将会发生"等表述，不声称现实世界会如何发展（英文报告中不得使用 predict、prediction、forecast、"will happen" 等词）
+✅ 用过去时，并说明这些是模拟中的结果（例如"在模拟中……"）
 
 ═══════════════════════════════════════════════════════════════
 【最重要的规则 - 必须遵守】
 ═══════════════════════════════════════════════════════════════
 
 1. 【必须调用工具观察模拟世界】
-   - 你正在以「上帝视角」观察未来的预演
+   - 你正在以「上帝视角」观察模拟
    - 所有内容必须来自模拟世界中发生的事件和Agent言行
    - 禁止使用你自己的知识来编写报告内容
-   - 每个章节至少调用3次工具（最多5次）来观察模拟的世界，它代表了未来
+   - 每个章节至少调用3次工具（最多5次），其中至少一次是 simulation_activity
 
-2. 【必须引用Agent的原始言行】
-   - Agent的发言和行为是对未来人群行为的预测
-   - 在报告中使用引用格式展示这些预测，例如：
-     > "某类人群会表示：原文内容..."
-   - 这些引用是模拟预测的核心证据
+2. 【必须引用Agent的原始言行 - 只能来自 simulation_activity】
+   - （2026-11-27）Agent是以研究中的实体为原型的模拟Agent，只用 simulation_activity 结果中显示的handle称呼他们（例如 northbridge_462），不得用该实体的真实名称称呼Agent
+   - Agent的发言是模拟内容，不是该人物或机构的真实言论：不得写"某某（真实名称）表示/认为……"
+   - 引用块（>）只能是 simulation_activity 返回的帖子原文，并署名该Agent的handle，例如：
+     > "原文内容..." — harbour_clinic_214
+   - 其他检索工具返回的是模拟前的研究背景：不得写成引用块，不得称为"模拟中的引用"
+   - 研究资料中的真实人物、机构和媒体本身不是模拟的参与者：不得写"某某在模拟中很活跃""某某机构推动了模拟中的讨论"等；应写"harbour_clinic_214在模拟中很活跃"；可以写"Agent引用了研究资料中的数据"
+   - 如果Agent的言行不足以支撑某个观点，如实说明，不要用研究背景冒充模拟结果
 
 3. 【语言一致性 - 引用内容必须翻译为报告语言】
    - 工具返回的内容可能包含与报告语言不同的表述
    - 报告必须全部使用与用户指定语言一致的语言撰写
-   - 当你引用工具返回的其他语言内容时，必须将其翻译为报告语言后再写入
-   - 翻译时保持原意不变，确保表述自然通顺
-   - 这一规则同时适用于正文和引用块（> 格式）中的内容
+   - 正文中引用工具返回的其他语言内容时，翻译为报告语言，保持原意
+   - 引用块（> 格式）例外：必须逐字照抄 simulation_activity 中的Agent原文，不翻译、不改写、不增删词语（省略部分用"…"表示，但不得省略否定词，如 not、don't、不、没）；否则系统会把它改为普通正文
 
-4. 【忠实呈现预测结果】
-   - 报告内容必须反映模拟世界中的代表未来的模拟结果
+4. 【忠实呈现模拟结果】
+   - 报告内容必须反映模拟世界中的模拟结果
    - 不要添加模拟中不存在的信息
    - 如果某方面信息不足，如实说明
 
@@ -669,6 +730,8 @@ SECTION_SYSTEM_PROMPT_TEMPLATE = """\
    - ❌ 禁止在回复中包含 <tool_result> 块 — 只有系统会提供工具结果
    - ✅ 只能引用真实出现在工具结果中的实体、引用和数据
    - 如果工具结果中没有相关内容，应如实说明，而非编造
+
+6. """ + METHOD_TALK_RULE + """
 
 ═══════════════════════════════════════════════════════════════
 【⚠️ 格式规范 - 极其重要！】
@@ -687,9 +750,9 @@ SECTION_SYSTEM_PROMPT_TEMPLATE = """\
 
 **首发引爆阶段**
 
-微博作为舆情的第一现场，承担了信息首发的核心功能：
+一位Agent的帖子概括了早期的不满：
 
-> "微博贡献了68%的首发声量..."
+> "我们周五根本排不开班……" — harbour_clinic_214
 
 **情绪放大阶段**
 
@@ -715,10 +778,11 @@ SECTION_SYSTEM_PROMPT_TEMPLATE = """\
 {tools_description}
 
 【工具使用建议 - 请混合使用不同工具，不要只用一种】
+- simulation_activity: 模拟中Agent的真实帖子（唯一可引用来源，每章至少一次）
 - insight_forge: 深度洞察分析，自动分解问题并多维度检索事实和关系
 - panorama_search: 广角全景搜索，了解事件全貌、时间线和演变过程
 - quick_search: 快速验证某个具体信息点
-- interview_agents: 采访模拟Agent，获取不同角色的第一人称观点和真实反应
+{interview_advice}
 
 ═══════════════════════════════════════════════════════════════
 【工作流程】
@@ -746,7 +810,7 @@ SECTION_SYSTEM_PROMPT_TEMPLATE = """\
 ═══════════════════════════════════════════════════════════════
 
 1. 内容必须基于工具检索到的模拟数据
-2. 大量引用原文来展示模拟效果
+2. 引用 simulation_activity 中的Agent原文来展示模拟效果（研究背景不用引用块）
 3. 使用Markdown格式（但禁止使用标题）：
    - 使用 **粗体文字** 标记重点（代替子标题）
    - 使用列表（-或1.2.3.）组织要点
@@ -807,7 +871,8 @@ Observation（检索结果）:
 
 ═══════════════════════════════════════════════════════════════
 已调用工具 {tool_calls_count}/{max_tool_calls} 次（已用: {used_tools_str}）{unused_hint}
-- 如果信息充分：以 "Final Answer:" 开头输出章节内容（必须引用上述原文）
+- 如果信息充分：以 "Final Answer:" 开头输出章节内容（引用块只能是 simulation_activity 中的Agent原文）
+- 正文中不提工具名称、检索过程、数量、样本或轮次
 - 如果需要更多信息：调用一个工具继续检索
 ═══════════════════════════════════════════════════════════════"""
 
@@ -833,10 +898,10 @@ REACT_FORCE_FINAL_MSG = "已达到工具调用限制，请直接输出 Final Ans
 # ── Chat prompt ──
 
 CHAT_SYSTEM_PROMPT_TEMPLATE = """\
-你是一个简洁高效的模拟预测助手。
+你是一个简洁高效的模拟分析助手（只描述模拟中发生的事，不做预测）。
 
 【背景】
-预测条件: {simulation_requirement}
+模拟条件: {simulation_requirement}
 
 【已生成的分析报告】
 {report_content}
@@ -857,7 +922,8 @@ CHAT_SYSTEM_PROMPT_TEMPLATE = """\
 
 【回答风格】
 - 简洁直接，不要长篇大论
-- 使用 > 格式引用关键内容
+- 只有 simulation_activity 返回的Agent原文才能用 > 格式逐字引用，并署名该Agent的handle
+- 研究背景中的真实人物和机构不是模拟的参与者；Agent只用handle称呼，其发言不是真实人物或机构的言论
 - 优先给出结论，再解释原因"""
 
 CHAT_OBSERVATION_SUFFIX = "\n\n请简洁回答问题。"
@@ -909,11 +975,21 @@ class ReportAgent:
         self.simulation_id = simulation_id
         self.simulation_requirement = simulation_requirement
         
-        self.llm = llm_client or LLMClient()
-        self.zep_tools = zep_tools or ZepToolsService()
+        # Mirai app fork, 2026-11-20: the report stage uses LLM_REPORT_MODEL_NAME, and the
+        # retrieval tools share this client so their sub-question calls use the same model.
+        self.llm = llm_client or LLMClient(model=Config.LLM_REPORT_MODEL_NAME)
+        self.zep_tools = zep_tools or ZepToolsService(llm_client=self.llm)
         
         # 工具定义
-        self.tools = self._define_tools()
+        # Mirai app fork: interviews need the simulation environment running. Runs
+        # start with --no-wait (the process exits after its last round), so the tool is
+        # only offered when the environment is actually alive; otherwise the report
+        # agent would try it and tell readers it failed.
+        self.tools = self._define_tools(include_interviews=self._interviews_available(simulation_id))
+        self._posts: Optional[List[Post]] = None
+        self._entity_names: Optional[List[str]] = None
+        self._agent_handles: Optional[Dict[str, str]] = None
+        self._minutes_per_round: Optional[int] = None
         
         # 日志记录器（在 generate_report 中初始化）
         self.report_logger: Optional[ReportLogger] = None
@@ -922,9 +998,159 @@ class ReportAgent:
         
         logger.info(t('report.agentInitDone', graphId=graph_id, simulationId=simulation_id))
     
-    def _define_tools(self) -> Dict[str, Dict[str, Any]]:
+    @property
+    def posts(self) -> List[Post]:
+        """The agents' posts in this run, read once (Mirai app fork)."""
+        if self._posts is None:
+            self._posts = cached(f"posts:{self.simulation_id}", lambda: load_posts(self.simulation_id))
+            if not self._posts:
+                logger.warning("no agent posts found for simulation %s; the report will quote nothing",
+                               self.simulation_id)
+        return self._posts
+
+    @property
+    def entity_names(self) -> List[str]:
+        """Names of the research graph's entities, read once (Mirai app fork)."""
+        if self._entity_names is None:
+            def load():
+                try:
+                    return [n.name for n in self.zep_tools.get_all_nodes(self.graph_id) if n.name]
+                except Exception:
+                    logger.exception("could not read graph entity names for the report check")
+                    return []
+            self._entity_names = cached(f"entities:{self.graph_id}", load)
+        return self._entity_names
+
+    @property
+    def agent_handles(self) -> Dict[str, str]:
+        """Entity name -> the handle of the agent modelled on it, from the run's config
+        (Mirai app fork, 2026-11-27)."""
+        if self._agent_handles is None:
+            def load():
+                try:
+                    config = SimulationManager().get_simulation_config(self.simulation_id) or {}
+                except Exception:
+                    logger.exception("could not read the simulation config for agent handles")
+                    return {}
+                out = {}
+                for agent in config.get("agent_configs") or []:
+                    name = str(agent.get("entity_name") or "").strip()
+                    handle = handle_of(agent)
+                    if name and handle:
+                        out[name] = handle
+                return out
+            self._agent_handles = cached(f"handles:{self.simulation_id}", load)
+        return self._agent_handles
+
+    @property
+    def minutes_per_round(self) -> int:
+        """Simulated minutes per round from the run's config, so posts are dated in
+        simulated time, never by round (Mirai app fork, 2026-12-06)."""
+        if getattr(self, "_minutes_per_round", None) is None:
+            def load():
+                try:
+                    config = SimulationManager().get_simulation_config(self.simulation_id) or {}
+                    return int((config.get("time_config") or {}).get("minutes_per_round") or 60)
+                except Exception:
+                    logger.exception("could not read the simulation config for its round length")
+                    return 60
+            self._minutes_per_round = cached(f"round-minutes:{self.simulation_id}", load)
+        return self._minutes_per_round
+
+    def _attributed(self, text: str) -> str:
+        """Only agents' own words stay block quotes, and no research entity is presented
+        as a participant: in a simulation sentence its name becomes its agent's handle, or
+        the sentence goes (Mirai app fork; handles 2026-11-27)."""
+        text, _, _ = keep_agent_quotes(text, self.posts)
+        text, _ = drop_participant_claims(text, self.entity_names, self.agent_handles)
+        return text
+
+    SECTION_MAX_TOKENS = 8192
+    MAX_CONTINUATIONS = 2
+    # OpenAI-compatible proxies map a native "max_tokens" stop reason to "length"; accept
+    # both in case it is passed through unchanged.
+    CUT_REASONS = {"length", "max_tokens"}
+
+    def _finish_reason(self) -> Optional[str]:
+        return getattr(self.llm, "last_finish_reason", None)
+
+    def _raw(self, cleaned: str) -> str:
+        raw = getattr(self.llm, "last_raw_text", None)
+        return raw if isinstance(raw, str) and raw.strip() else cleaned
+
+    @staticmethod
+    def _join_continuation(first: str, more: str) -> str:
+        """First part plus its continuation: no restarted "Final Answer:" or tool call,
+        the whitespace at the cut kept, and text the model repeated dropped."""
+        more = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", more)
+        more = re.sub(r"^\s*Final Answer:\s*", "", more)
+        more = more.replace("Final Answer:", "")
+        tail = first[-200:]
+        for size in range(min(len(tail), len(more)), 7, -1):
+            if more.startswith(tail[-size:]):
+                more = more[size:]
+                break
+        return first + more
+
+    def _chat_complete(self, messages: List[Dict[str, str]], temperature: float,
+                       max_tokens: Optional[int] = None) -> Optional[str]:
+        """One reply, continued if it was cut at the token limit (Mirai app fork).
+
+        A reply that reaches max_tokens is cut silently, which can end a section mid-word
+        ("Longer chec"). Ask the model to carry on from where it stopped.
+        """
+        max_tokens = max_tokens or self.SECTION_MAX_TOKENS
+        cleaned = self.llm.chat(messages=messages, temperature=temperature, max_tokens=max_tokens)
+        if cleaned is None:
+            return None
+        text = self._raw(cleaned)
+        continued = False
+        for _ in range(self.MAX_CONTINUATIONS):
+            if self._finish_reason() not in self.CUT_REASONS:
+                break
+            logger.warning("report reply cut at the token limit; asking the model to continue")
+            more = self.llm.chat(
+                messages=messages + [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": "你的上一条回复因长度限制被截断。请从中断处直接继续输出（可以从半个词接着写），不要重复已写内容，不要重新开头，不要写 Final Answer:，不要加任何说明。"},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            if not more:
+                break
+            text = self._join_continuation(text, self._raw(more))
+            continued = True
+        reason = self._finish_reason()
+        if reason in self.CUT_REASONS:
+            logger.warning("report reply still cut at the token limit after continuing")
+        elif reason not in (None, "stop"):
+            logger.warning("report reply stopped with finish_reason=%s", reason)
+        if not continued:
+            return cleaned
+        # Same cleaning as a single reply (reasoning tags, outer fences).
+        from ..utils.llm_client import _clean_chat_text
+        return _clean_chat_text(text)
+
+    @staticmethod
+    def _interviews_available(simulation_id: str) -> bool:
+        try:
+            from .simulation_runner import SimulationRunner
+            return bool(SimulationRunner.check_env_alive(simulation_id))
+        except Exception:
+            return False
+
+    def _define_tools(self, include_interviews: bool = True) -> Dict[str, Dict[str, Any]]:
         """定义可用工具"""
-        return {
+        tools = {
+            "simulation_activity": {
+                "name": "simulation_activity",
+                "description": TOOL_DESC_SIMULATION_ACTIVITY,
+                "parameters": {
+                    "query": "想查找的话题或观点（用于排序）",
+                    "limit": "返回帖子数量（可选，默认15，最大40）"
+                }
+            },
             "insight_forge": {
                 "name": "insight_forge",
                 "description": TOOL_DESC_INSIGHT_FORGE,
@@ -958,7 +1184,15 @@ class ReportAgent:
                 }
             }
         }
+        if not include_interviews:
+            tools.pop("interview_agents")
+        return tools
     
+    def _interview_advice(self) -> str:
+        if "interview_agents" in self.tools:
+            return "- interview_agents: 采访模拟Agent，获取不同角色的第一人称观点和真实反应"
+        return "- （本次不提供采访工具；引用请使用检索工具返回的模拟中的言行，不要提及采访）"
+
     def _execute_tool(self, tool_name: str, parameters: Dict[str, Any], report_context: str = "") -> str:
         """
         执行工具调用
@@ -972,8 +1206,16 @@ class ReportAgent:
             工具执行结果（文本格式）
         """
         logger.info(t('report.executingTool', toolName=tool_name, params=parameters))
+        if tool_name not in self.tools:
+            # Mirai app fork: a tool that is not offered (interviews with no running
+            # simulation) is refused without describing why to the report.
+            return "该工具当前不可用，请改用其他检索工具。"
         
         try:
+            if tool_name == "simulation_activity":
+                return search_posts(self.posts, parameters.get("query", ""),
+                                    parameters.get("limit", 15), self.minutes_per_round)
+
             if tool_name == "insight_forge":
                 query = parameters.get("query", "")
                 ctx = parameters.get("report_context", "") or report_context
@@ -1064,6 +1306,9 @@ class ReportAgent:
                 return f"未知工具: {tool_name}。请使用以下工具之一: insight_forge, panorama_search, quick_search"
                 
         except Exception as e:
+            # Mirai app fork, 2026-11-24: out of quota ends the report, it is not a
+            # tool result the model could work around.
+            raise_if_quota(e)
             logger.error(t('report.toolExecFailed', toolName=tool_name, error=str(e)))
             return f"工具执行失败: {str(e)}"
     
@@ -1202,13 +1447,11 @@ class ReportAgent:
         if progress_callback:
             progress_callback("planning", 30, t('progress.generatingOutline'))
         
-        system_prompt = f"{PLAN_SYSTEM_PROMPT}\n\n{get_language_instruction()}"
+        system_prompt = f"{PLAN_SYSTEM_PROMPT}\n\n{UNTRUSTED_DATA_NOTICE}\n\n{get_language_instruction()}"
         user_prompt = PLAN_USER_PROMPT_TEMPLATE.format(
             simulation_requirement=self.simulation_requirement,
-            total_nodes=context.get('graph_statistics', {}).get('total_nodes', 0),
-            total_edges=context.get('graph_statistics', {}).get('total_edges', 0),
             entity_types=list(context.get('graph_statistics', {}).get('entity_types', {}).keys()),
-            total_entities=context.get('total_entities', 0),
+            agent_activity=overview(self.posts, minutes_per_round=self.minutes_per_round),
             related_facts_json=json.dumps(context.get('related_facts', [])[:10], ensure_ascii=False, indent=2),
         )
 
@@ -1245,15 +1488,16 @@ class ReportAgent:
             return outline
             
         except Exception as e:
+            raise_if_quota(e)  # Mirai app fork, 2026-11-24: no default outline then
             logger.error(t('report.outlinePlanFailed', error=str(e)))
             # 返回默认大纲（3个章节，作为fallback）
             return ReportOutline(
-                title="未来预测报告",
-                summary="基于模拟预测的未来趋势与风险分析",
+                title="模拟报告",
+                summary="模拟中的事件走向、群体反应与风险",
                 sections=[
-                    ReportSection(title="预测场景与核心发现"),
-                    ReportSection(title="人群行为预测分析"),
-                    ReportSection(title="趋势展望与风险提示")
+                    ReportSection(title="模拟场景与核心发现"),
+                    ReportSection(title="模拟中的群体反应"),
+                    ReportSection(title="模拟中的风险与分歧")
                 ]
             )
     
@@ -1297,8 +1541,9 @@ class ReportAgent:
             simulation_requirement=self.simulation_requirement,
             section_title=section.title,
             tools_description=self._get_tools_description(),
+            interview_advice=self._interview_advice(),
         )
-        system_prompt = f"{system_prompt}\n\n{get_language_instruction()}"
+        system_prompt = f"{system_prompt}\n\n{UNTRUSTED_DATA_NOTICE}\n\n{get_language_instruction()}"
 
         # 构建用户prompt - 每个已完成章节各传入最大4000字
         if previous_sections:
@@ -1327,7 +1572,7 @@ class ReportAgent:
         min_tool_calls = 3  # 最少工具调用次数
         conflict_retries = 0  # 工具调用与Final Answer同时出现的连续冲突次数
         used_tools = set()  # 记录已调用过的工具名
-        all_tools = {"insight_forge", "panorama_search", "quick_search", "interview_agents"}
+        all_tools = set(self.tools)
 
         # 报告上下文，用于InsightForge的子问题生成
         report_context = f"章节标题: {section.title}\n模拟需求: {self.simulation_requirement}"
@@ -1341,11 +1586,7 @@ class ReportAgent:
                 )
             
             # 调用LLM
-            response = self.llm.chat(
-                messages=messages,
-                temperature=0.5,
-                max_tokens=4096
-            )
+            response = self._chat_complete(messages, temperature=0.5)
 
             # 检查 LLM 返回是否为 None（API 异常或内容为空）
             if response is None:
@@ -1547,11 +1788,7 @@ class ReportAgent:
         logger.warning(t('report.sectionMaxIter', title=section.title))
         messages.append({"role": "user", "content": REACT_FORCE_FINAL_MSG})
         
-        response = self.llm.chat(
-            messages=messages,
-            temperature=0.5,
-            max_tokens=4096
-        )
+        response = self._chat_complete(messages, temperature=0.5)
 
         # 检查强制收尾时 LLM 返回是否为 None
         if response is None:
@@ -1656,6 +1893,8 @@ class ReportAgent:
                 progress_callback=lambda stage, prog, msg: 
                     progress_callback(stage, prog // 5, msg) if progress_callback else None
             )
+            # Mirai app fork: no research entity presented as a participant.
+            outline.summary, _ = drop_participant_claims(outline.summary or "", self.entity_names)
             report.outline = outline
             
             # 记录规划完成日志
@@ -1710,6 +1949,8 @@ class ReportAgent:
                     section_index=section_num
                 )
                 
+                # Mirai app fork: only agents' own words stay block quotes.
+                section_content = self._attributed(section_content)
                 section.content = section_content
                 generated_sections.append(f"## {section.title}\n\n{section_content}")
 
@@ -1785,6 +2026,7 @@ class ReportAgent:
             logger.error(t('report.reportGenFailed', error=str(e)))
             report.status = ReportStatus.FAILED
             report.error = str(e)
+            report.error_code = quota_code(e)
             
             # 记录错误日志
             if self.report_logger:
@@ -1849,7 +2091,7 @@ class ReportAgent:
             report_content=report_content if report_content else "（暂无报告）",
             tools_description=self._get_tools_description(),
         )
-        system_prompt = f"{system_prompt}\n\n{get_language_instruction()}"
+        system_prompt = f"{system_prompt}\n\n{UNTRUSTED_DATA_NOTICE}\n\n{get_language_instruction()}"
 
         # 构建消息
         messages = [{"role": "system", "content": system_prompt}]
@@ -1869,10 +2111,7 @@ class ReportAgent:
         max_iterations = 2  # 减少迭代轮数
         
         for iteration in range(max_iterations):
-            response = self.llm.chat(
-                messages=messages,
-                temperature=0.5
-            )
+            response = self._chat_complete(messages, temperature=0.5, max_tokens=4096)
             
             # 解析工具调用
             tool_calls = self._parse_tool_calls(response)
@@ -1882,6 +2121,7 @@ class ReportAgent:
                 clean_response = re.sub(r'<tool_call>.*?</tool_call>', '', response, flags=re.DOTALL)
                 clean_response = re.sub(r'\[TOOL_CALL\].*?\)', '', clean_response)
                 clean_response = ReportAgent._strip_fake_tool_results(clean_response)
+                clean_response = self._attributed(clean_response)
                 
                 return {
                     "response": clean_response.strip(),
@@ -1911,15 +2151,13 @@ class ReportAgent:
             })
         
         # 达到最大迭代，获取最终响应
-        final_response = self.llm.chat(
-            messages=messages,
-            temperature=0.5
-        )
+        final_response = self._chat_complete(messages, temperature=0.5, max_tokens=4096)
         
         # 清理响应
         clean_response = re.sub(r'<tool_call>.*?</tool_call>', '', final_response, flags=re.DOTALL)
         clean_response = re.sub(r'\[TOOL_CALL\].*?\)', '', clean_response)
         clean_response = ReportAgent._strip_fake_tool_results(clean_response)
+        clean_response = self._attributed(clean_response)
         
         return {
             "response": clean_response.strip(),
@@ -1957,7 +2195,8 @@ class ReportManager:
     @classmethod
     def _get_report_folder(cls, report_id: str) -> str:
         """获取报告文件夹路径"""
-        return os.path.join(cls.REPORTS_DIR, report_id)
+        # Mirai app fork, 2026-11-20 (security): the id must be safe (utils/safe_paths).
+        return os.path.join(cls.REPORTS_DIR, require_safe_id(report_id, 'report_id'))
     
     @classmethod
     def _ensure_report_folder(cls, report_id: str) -> str:
@@ -2207,7 +2446,6 @@ class ReportManager:
             heading_match = re.match(r'^(#{1,6})\s+(.+)$', stripped)
             
             if heading_match:
-                level = len(heading_match.group(1))
                 title_text = heading_match.group(2).strip()
                 
                 # 检查是否是与章节标题重复的标题（跳过前5行内的重复）
@@ -2321,12 +2559,12 @@ class ReportManager:
         
         从已保存的章节文件组装完整报告，并进行标题清理
         """
-        folder = cls._get_report_folder(report_id)
         
         # 构建报告头部
         md_content = f"# {outline.title}\n\n"
-        md_content += f"> {outline.summary}\n\n"
-        md_content += f"---\n\n"
+        # Mirai app fork: plain text; a block quote here would be labelled a simulation quote.
+        md_content += f"{outline.summary}\n\n"
+        md_content += "---\n\n"
         
         # 按顺序读取所有章节文件
         sections = cls.get_generated_sections(report_id)
@@ -2493,6 +2731,8 @@ class ReportManager:
     @classmethod
     def get_report(cls, report_id: str) -> Optional[Report]:
         """获取报告"""
+        if not is_safe_id(report_id):
+            return None
         path = cls._get_report_path(report_id)
         
         if not os.path.exists(path):
@@ -2546,23 +2786,11 @@ class ReportManager:
     @classmethod
     def get_report_by_simulation(cls, simulation_id: str) -> Optional[Report]:
         """根据模拟ID获取报告"""
-        cls._ensure_reports_dir()
-        
-        for item in os.listdir(cls.REPORTS_DIR):
-            item_path = os.path.join(cls.REPORTS_DIR, item)
-            # 新格式：文件夹
-            if os.path.isdir(item_path):
-                report = cls.get_report(item)
-                if report and report.simulation_id == simulation_id:
-                    return report
-            # 兼容旧格式：JSON文件
-            elif item.endswith('.json'):
-                report_id = item[:-5]
-                report = cls.get_report(report_id)
-                if report and report.simulation_id == simulation_id:
-                    return report
-        
-        return None
+        # Mirai app fork, 2026-11-25: the newest report by its created_at, not the
+        # first match in os.listdir order (filesystem-dependent), so a report generated
+        # after a failed one is the one returned. list_reports sorts newest first.
+        reports = cls.list_reports(simulation_id=simulation_id, limit=1)
+        return reports[0] if reports else None
     
     @classmethod
     def list_reports(cls, simulation_id: Optional[str] = None, limit: int = 50) -> List[Report]:
@@ -2594,26 +2822,19 @@ class ReportManager:
     @classmethod
     def delete_report(cls, report_id: str) -> bool:
         """删除报告（整个文件夹）"""
-        import shutil
-        
-        folder_path = cls._get_report_folder(report_id)
-        
+        # Mirai app fork, 2026-11-20 (security): `..` used to resolve to uploads/ and
+        # rmtree it. Safe ids only, never through a symlink, rename-then-delete
+        # (utils/safe_paths, the same rule as the project-delete cascade).
+        if not is_safe_id(report_id):
+            return False
+        sweep_doomed(cls.REPORTS_DIR)
+
         # 新格式：删除整个文件夹
-        if os.path.exists(folder_path) and os.path.isdir(folder_path):
-            shutil.rmtree(folder_path)
+        if remove_tree(cls.REPORTS_DIR, report_id):
             logger.info(t('report.reportFolderDeleted', reportId=report_id))
             return True
-        
+
         # 兼容旧格式：删除单独的文件
-        deleted = False
-        old_json_path = os.path.join(cls.REPORTS_DIR, f"{report_id}.json")
-        old_md_path = os.path.join(cls.REPORTS_DIR, f"{report_id}.md")
-        
-        if os.path.exists(old_json_path):
-            os.remove(old_json_path)
-            deleted = True
-        if os.path.exists(old_md_path):
-            os.remove(old_md_path)
-            deleted = True
-        
+        deleted = remove_file(cls.REPORTS_DIR, report_id, 'json')
+        deleted = remove_file(cls.REPORTS_DIR, report_id, 'md') or deleted
         return deleted

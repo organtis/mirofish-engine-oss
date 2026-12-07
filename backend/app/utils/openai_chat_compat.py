@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from .provider_quota import raise_if_quota
+
 
 def is_gpt5_family(model: Optional[str]) -> bool:
     """Return True when model belongs to GPT-5 family aliases/snapshots."""
@@ -54,7 +56,14 @@ def create_chat_completion(
         else:
             kwargs["max_tokens"] = max_tokens
 
-    return client.chat.completions.create(**kwargs)
+    try:
+        return client.chat.completions.create(**kwargs)
+    except Exception as error:
+        # Mirai app fork, 2026-11-24: an out-of-quota answer becomes ProviderQuotaError
+        # (code LLM_QUOTA, fixed message), so callers stop instead of retrying or falling
+        # back; every other error propagates unchanged.
+        raise_if_quota(error)
+        raise
 
 
 def extract_chat_completion_text(response: Any) -> str:

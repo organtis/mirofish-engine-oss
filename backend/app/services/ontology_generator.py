@@ -3,11 +3,14 @@
 接口1：分析文本内容，生成适合社会模拟的实体和关系类型定义
 """
 
-import json
+# Mirai app fork, 2026-11-17: unused import and placeholder-less f-strings removed
+# (Ruff); no behaviour change.
 import logging
 import re
 from typing import Dict, Any, List, Optional
+from ..config import Config
 from ..utils.llm_client import LLMClient
+from ..utils.llm_limits import llm_timeout_seconds  # Mirai app fork, 2026-11-29
 from ..utils.locale import get_language_instruction
 from ..utils.file_parser import split_text_into_chunks
 from ..utils.ontology import (
@@ -15,6 +18,7 @@ from ..utils.ontology import (
     normalize_ontology_attributes,
     normalize_ontology_source_targets,
 )
+from ..utils.untrusted import UNTRUSTED_DATA_NOTICE, wrap
 
 logger = logging.getLogger(__name__)
 
@@ -198,13 +202,21 @@ class OntologyGenerator:
     """
     
     def __init__(self, llm_client: Optional[LLMClient] = None):
-        self.llm_client = llm_client or LLMClient()
+        # Mirai app fork, 2026-11-20: ontology uses LLM_PREPARE_MODEL_NAME.
+        # Mirai app fork, 2026-11-29: each call has ENGINE_LLM_TIMEOUT_SECONDS and no SDK
+        # retries, so the request can keep to its deadline (app/utils/llm_limits.py).
+        self.llm_client = llm_client or LLMClient(
+            model=Config.LLM_PREPARE_MODEL_NAME,
+            timeout=llm_timeout_seconds(),
+            max_retries=0,
+        )
     
     def generate(
         self,
         document_texts: List[str],
         simulation_requirement: str,
-        additional_context: Optional[str] = None
+        additional_context: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         生成本体定义
@@ -225,7 +237,7 @@ class OntologyGenerator:
         )
         
         lang_instruction = get_language_instruction()
-        system_prompt = f"{ONTOLOGY_SYSTEM_PROMPT}\n\n{lang_instruction}\nIMPORTANT: Entity type names MUST be in English PascalCase (e.g., 'PersonEntity', 'MediaOrganization'). Relationship type names MUST be in English UPPER_SNAKE_CASE (e.g., 'WORKS_FOR'). Attribute names MUST be in English snake_case. Only description fields and analysis_summary should use the specified language above."
+        system_prompt = f"{ONTOLOGY_SYSTEM_PROMPT}\n\n{UNTRUSTED_DATA_NOTICE}\n\n{lang_instruction}\nIMPORTANT: Entity type names MUST be in English PascalCase (e.g., 'PersonEntity', 'MediaOrganization'). Relationship type names MUST be in English UPPER_SNAKE_CASE (e.g., 'WORKS_FOR'). Attribute names MUST be in English snake_case. Only description fields and analysis_summary should use the specified language above."
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message}
@@ -240,6 +252,7 @@ class OntologyGenerator:
             # the same budget. Let the provider use its model-specific limit.
             max_tokens=None,
             max_attempts=2,
+            deadline=deadline,  # Mirai app fork, 2026-11-29
         )
         
         # 验证和后处理
@@ -264,13 +277,15 @@ class OntologyGenerator:
         
         combined_text = self._build_document_context(document_texts)
         
+        # Mirai app fork, 2026-11-19: user and web text escaped inside tags, and the
+        # system prompt marks them as untrusted data.
         message = f"""## 模拟需求
 
-{simulation_requirement}
+{wrap("scenario", simulation_requirement)}
 
 ## 文档内容
 
-{combined_text}
+{wrap("documents", combined_text)}
 """
         
         if additional_context:
@@ -634,10 +649,11 @@ class OntologyGenerator:
         Returns:
             Python代码字符串
         """
+        # Mirai app fork, 2026-12-05: no product name in the generated module docstring.
         code_lines = [
             '"""',
             '自定义实体类型定义',
-            '由MiroFish自动生成，用于社会舆论模拟',
+            '自动生成，用于社会舆论模拟',
             '"""',
             '',
             'from pydantic import Field',
@@ -663,8 +679,8 @@ class OntologyGenerator:
                     attr_desc = attr.get("description", attr_name)
                     code_lines.append(f'    {attr_name}: EntityText = Field(')
                     code_lines.append(f'        description="{attr_desc}",')
-                    code_lines.append(f'        default=None')
-                    code_lines.append(f'    )')
+                    code_lines.append('        default=None')
+                    code_lines.append('    )')
             else:
                 code_lines.append('    pass')
             
@@ -691,8 +707,8 @@ class OntologyGenerator:
                     attr_desc = attr.get("description", attr_name)
                     code_lines.append(f'    {attr_name}: EntityText = Field(')
                     code_lines.append(f'        description="{attr_desc}",')
-                    code_lines.append(f'        default=None')
-                    code_lines.append(f'    )')
+                    code_lines.append('        default=None')
+                    code_lines.append('    )')
             else:
                 code_lines.append('    pass')
             

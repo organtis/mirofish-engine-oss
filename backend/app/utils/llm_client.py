@@ -6,10 +6,12 @@ LLM客户端封装
 import json
 import logging
 import re
+import time
 from typing import Optional, Dict, Any, List
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 from ..config import Config
+from .llm_deadline import DeadlineTransport, call_within
 from .openai_chat_compat import create_chat_completion, extract_chat_completion_text
 
 
@@ -95,18 +97,32 @@ class LLMClient:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        model: Optional[str] = None
+        model: Optional[str] = None,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
     ):
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
         self.model = model or Config.LLM_MODEL_NAME
-        
+
         if not self.api_key:
             raise ValueError("LLM_API_KEY 未配置")
-        
+
+        # Mirai app fork, 2026-11-29: a caller may bound each request (`timeout`) and
+        # turn off the SDK's own retries; left out, the SDK defaults apply as before.
+        options: Dict[str, Any] = {}
+        if timeout is not None:
+            options["timeout"] = timeout
+            # Mirai app fork, 2026-12-07: a bounded client can also end a reply at a
+            # call's wall-clock limit (app/utils/llm_deadline.py).
+            options["http_client"] = DefaultHttpxClient(transport=DeadlineTransport())
+        if max_retries is not None:
+            options["max_retries"] = max_retries
+        self.timeout = timeout
         self.client = OpenAI(
             api_key=self.api_key,
-            base_url=self.base_url
+            base_url=self.base_url,
+            **options,
         )
 
     def _create_completion(
@@ -116,17 +132,27 @@ class LLMClient:
         temperature: Optional[float],
         max_tokens: Optional[int],
         response_format: Optional[Dict[str, Any]],
+        timeout: Optional[float] = None,
     ) -> Any:
         """Send one raw Chat Completions request through the compatibility layer."""
 
-        return create_chat_completion(
-            self.client,
-            model=self.model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format=response_format,
-        )
+        client = self.client if timeout is None else self.client.with_options(timeout=timeout)
+
+        def send() -> Any:
+            return create_chat_completion(
+                client,
+                model=self.model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+            )
+
+        if timeout is None:
+            return send()
+        # Mirai app fork, 2026-12-07: `timeout` is a wall-clock limit for the whole
+        # call, not only the SDK's per-read timeout (app/utils/llm_deadline.py).
+        return call_within(send, timeout)
     
     def chat(
         self,
@@ -153,7 +179,13 @@ class LLMClient:
             max_tokens=max_tokens,
             response_format=response_format,
         )
+        # Mirai app fork, 2026-11-17: callers can tell a reply cut at the token limit ("length").
+        choices = getattr(response, "choices", None) or []
+        self.last_finish_reason = getattr(choices[0], "finish_reason", None) if choices else None
         content = extract_chat_completion_text(response)
+        # The uncleaned text, so a continued reply can be joined without losing the
+        # whitespace or line breaks at the cut.
+        self.last_raw_text = content
         return _clean_chat_text(content)
     
     def chat_json(
@@ -162,21 +194,34 @@ class LLMClient:
         temperature: float = 0.3,
         max_tokens: Optional[int] = 4096,
         max_attempts: int = 1,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         发送聊天请求并返回JSON
-        
+
         Args:
             messages: 消息列表
             temperature: 温度参数
             max_tokens: 最大token数
             max_attempts: 内容生成尝试次数（不含一次明确的JSON模式能力降级）
-            
+            deadline: (Mirai app fork, 2026-11-29) a `time.monotonic()` value; no request
+                starts after it, and each one gets at most the time left (2026-12-07: as a
+                wall-clock limit; past it the call raises openai.APITimeoutError)
+
         Returns:
             解析后的JSON对象
         """
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+
+        def request_timeout() -> Optional[float]:
+            if deadline is None:
+                return None
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise LLMResponseError("The LLM step ran out of time")
+            limit = getattr(self, "timeout", None)
+            return left if limit is None else min(limit, left)
 
         response_format: Optional[Dict[str, str]] = {"type": "json_object"}
         request_max_tokens = max_tokens
@@ -193,6 +238,7 @@ class LLMClient:
                         temperature=temperature,
                         max_tokens=request_max_tokens,
                         response_format=response_format,
+                        timeout=request_timeout(),
                     )
                 except Exception as error:
                     if (

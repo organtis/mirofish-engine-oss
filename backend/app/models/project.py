@@ -6,12 +6,12 @@
 import os
 import json
 import uuid
-import shutil
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 from enum import Enum
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from ..config import Config
+from ..utils.safe_paths import is_safe_id, remove_tree, require_safe_id, sweep_doomed
 
 
 class ProjectStatus(str, Enum):
@@ -118,7 +118,8 @@ class ProjectManager:
     @classmethod
     def _get_project_dir(cls, project_id: str) -> str:
         """获取项目目录路径"""
-        return os.path.join(cls.PROJECTS_DIR, project_id)
+        # Mirai app fork, 2026-11-20 (security): the id must be safe (utils/safe_paths).
+        return os.path.join(cls.PROJECTS_DIR, require_safe_id(project_id, 'project_id'))
     
     @classmethod
     def _get_project_meta_path(cls, project_id: str) -> str:
@@ -190,6 +191,8 @@ class ProjectManager:
         Returns:
             Project对象，如果不存在返回None
         """
+        if not is_safe_id(project_id):
+            return None
         meta_path = cls._get_project_meta_path(project_id)
         
         if not os.path.exists(meta_path):
@@ -245,13 +248,12 @@ class ProjectManager:
         Returns:
             是否删除成功
         """
-        project_dir = cls._get_project_dir(project_id)
-        
-        if not os.path.exists(project_dir):
+        # Mirai app fork, 2026-11-20 (security): safe ids only, never through a
+        # symlink, rename-then-delete (utils/safe_paths).
+        if not is_safe_id(project_id):
             return False
-        
-        shutil.rmtree(project_dir)
-        return True
+        sweep_doomed(cls.PROJECTS_DIR)
+        return remove_tree(cls.PROJECTS_DIR, project_id)
     
     @classmethod
     def save_file_to_project(cls, project_id: str, file_storage, original_filename: str) -> Dict[str, str]:
@@ -294,6 +296,38 @@ class ProjectManager:
         with open(text_path, 'w', encoding='utf-8') as f:
             f.write(text)
     
+    @classmethod
+    def save_sources(cls, project_id: str, sources: List[Dict[str, Any]]) -> None:
+        """Mirai app fork, 2026-11-16: research sources with provenance (JSON ingest)."""
+        path = os.path.join(cls._get_project_dir(project_id), 'sources.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(sources, f, ensure_ascii=False)
+
+    @classmethod
+    def save_episode_sources(cls, project_id: str, mapping: Dict[str, int]) -> None:
+        """Mirai app fork: which research source each Zep episode was built from
+        (episode uuid -> source number), recorded when the graph is built."""
+        path = os.path.join(cls._get_project_dir(project_id), 'episode_sources.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(mapping, f)
+
+    @classmethod
+    def get_episode_sources(cls, project_id: str) -> Dict[str, int]:
+        path = os.path.join(cls._get_project_dir(project_id), 'episode_sources.json')
+        if not os.path.exists(path):
+            return {}
+        with open(path, 'r', encoding='utf-8') as f:
+            return {str(k): int(v) for k, v in json.load(f).items()}
+
+    @classmethod
+    def get_sources(cls, project_id: str) -> Optional[List[Dict[str, Any]]]:
+        """Sources saved by a JSON ingest, or None for an upload-based project."""
+        path = os.path.join(cls._get_project_dir(project_id), 'sources.json')
+        if not os.path.exists(path):
+            return None
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+
     @classmethod
     def get_extracted_text(cls, project_id: str) -> Optional[str]:
         """获取提取的文本"""

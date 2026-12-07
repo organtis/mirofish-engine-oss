@@ -9,7 +9,6 @@ import threading
 from flask import request, jsonify, send_file
 
 from . import report_bp
-from ..config import Config
 from ..services.report_agent import ReportAgent, ReportManager, ReportStatus
 from ..services.simulation_manager import SimulationManager
 from ..services.simulation_runner import SimulationRunner, RunnerStatus
@@ -17,6 +16,8 @@ from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..models.project import ProjectManager, ProjectStatus
 from ..models.task import TaskManager, TaskStatus
 from ..utils.logger import get_logger
+from ..utils.provider_quota import quota_code  # Mirai app fork, 2026-11-24
+from ..utils.usage import bind_context  # Mirai app fork, 2026-11-19
 from ..utils.locale import t, get_locale, set_locale
 from ..utils.zep_lifecycle import (
     graph_lifecycle_lock,
@@ -283,16 +284,18 @@ def generate_report():
                     else:
                         task_manager.fail_task(
                             task_id,
-                            report.error or t('api.reportGenerateFailed')
+                            report.error or t('api.reportGenerateFailed'),
+                            # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA.
+                            error_code=report.error_code,
                         )
                 except Exception as e:
                     logger.error(f"报告生成失败: {str(e)}")
-                    task_manager.fail_task(task_id, str(e))
+                    task_manager.fail_task(task_id, str(e), error_code=quota_code(e))
                 finally:
                     unregister_graph_reader(graph_id, report_id)
 
             try:
-                thread = threading.Thread(target=run_generate, daemon=True)
+                thread = threading.Thread(target=bind_context(run_generate), daemon=True)  # Mirai app fork, 2026-11-19: keeps the usage scope
                 thread.start()
             except Exception:
                 unregister_graph_reader(graph_id, report_id)
@@ -564,6 +567,15 @@ def download_report(report_id: str):
 def delete_report(report_id: str):
     """删除报告"""
     try:
+        # Mirai app fork, 2026-11-20 (privacy): a report still being generated would
+        # recreate its folder after the delete; the caller retries once it has finished.
+        if any(
+            task.get('task_type') == 'report_generate'
+            and (task.get('metadata') or {}).get('report_id') == report_id
+            and task.get('status') in (TaskStatus.PENDING.value, TaskStatus.PROCESSING.value)
+            for task in TaskManager().list_tasks()
+        ):
+            return jsonify({"success": False, "error": "Report still being generated"}), 409
         success = ReportManager.delete_report(report_id)
         
         if not success:

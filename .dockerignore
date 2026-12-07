@@ -21,3 +21,15 @@ frontend/dist
 frontend/.vite
 
 backend/uploads
+backend/models
+
+# Mirai app fork, 2026-11-16: never bake any .env into the image, nor local logs, run
+# data or test caches (they can hold scenario text from real runs).
+backend/logs
+backend/log
+**/*.log
+**/.pytest_cache
+backend/tests
+**/.env
+**/.env.*
+!**/.env.example

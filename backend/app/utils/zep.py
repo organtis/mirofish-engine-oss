@@ -1,7 +1,13 @@
-"""Shared Zep Cloud client, request limits, and retry policy."""
+"""Shared Zep Cloud client, request limits, and retry policy.
+
+Mirai app fork, 2026-11-27: the shared client records its episode and search calls
+per run (`instrument_zep_client`, app/utils/usage.py).
+"""
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
 import time
 from functools import lru_cache
@@ -13,6 +19,8 @@ from zep_cloud.core.api_error import ApiError as ZepApiError
 
 from ..config import Config
 from .logger import get_logger
+from .provider_quota import quota_code
+from . import usage
 
 logger = get_logger("mirofish.zep")
 
@@ -25,7 +33,14 @@ ZEP_CLOUD_BASE_URL = "https://api.getzep.com/api/v2"
 ZEP_HTTP_REQUEST_TIMEOUT_SECONDS = 60.0
 # Zep ingestion is asynchronous and may take several minutes. Preserve the
 # original GraphBuilder deadline while keeping it separate from HTTP timeout.
-ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = 600
+# Mirai app fork, 2026-11-16: ZEP_INGESTION_WAIT_TIMEOUT_SECONDS (env) overrides it
+# for deployments where ingestion is slower; anything not a positive integer keeps 600.
+def _ingestion_wait_timeout(default: int = 600) -> int:
+    raw = os.environ.get("ZEP_INGESTION_WAIT_TIMEOUT_SECONDS", "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else default
+
+
+ZEP_INGESTION_WAIT_TIMEOUT_SECONDS = _ingestion_wait_timeout()
 MAX_ZEP_SEARCH_QUERY_CHARS = 400
 MAX_ZEP_SEARCH_RESULTS = 50
 
@@ -55,11 +70,121 @@ def normalize_zep_search_limit(limit: Any) -> int:
 
 @lru_cache(maxsize=4)
 def _cached_zep_client(api_key: str, timeout: float) -> Zep:
-    return Zep(
+    return instrument_zep_client(Zep(
         api_key=api_key,
         base_url=ZEP_CLOUD_BASE_URL,
         timeout=timeout,
+    ))
+
+
+# --- per-run usage (Mirai app fork, 2026-11-27) -------------------------------------
+# The shared client's calls that add episodes directly (graph.add, graph.add_batch) and
+# graph searches are recorded in the current run's usage file after they succeed: the
+# episode count and size, never the text or the query. Batch API items are recorded by
+# the graph builder once the batch is processed (a draft that never runs is not counted),
+# so batch.add is not wrapped. Other calls pass through. A recording error is logged and
+# never reaches the caller.
+#
+# The figures are a lower bound: a call is recorded once when it returns, so a request
+# the SDK retried internally after the server had already accepted it, or a call that
+# raised although the server accepted it, is not counted again.
+
+_INSTRUMENTED = "_mirofish_zep_usage"
+
+
+def _item_bytes(item: Any) -> int:
+    data = getattr(item, "data", None)
+    if data is None:
+        data = getattr(item, "content", None)  # a batch thread message
+    return usage.zep_data_bytes(data)
+
+
+def batch_item_sizes(items: Any) -> list[int]:
+    """Data size in bytes of each Batch API item (episode data or message content)."""
+    return [_item_bytes(item) for item in items or ()]
+
+
+def _graph_add_sizes(arguments: dict) -> list[int]:  # graph.add(data=...)
+    return [usage.zep_data_bytes(arguments.get("data"))]
+
+
+def _graph_add_batch_sizes(arguments: dict) -> list[int]:  # graph.add_batch(episodes=[...])
+    return batch_item_sizes(arguments.get("episodes"))
+
+
+def _no_episodes(_arguments: dict) -> list[int]:
+    return []
+
+
+def _record_call(
+    method: Callable[..., Any],
+    operation: str,
+    sizes: Callable[[dict], list[int]],
+    args: tuple,
+    kwargs: dict,
+) -> None:
+    try:
+        episode_sizes: list[int] = []
+        if operation == "episode":
+            try:
+                signature = inspect.signature(method)
+                arguments = dict(signature.bind_partial(*args, **kwargs).arguments)
+                for name, parameter in signature.parameters.items():
+                    if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+                        arguments.update(arguments.pop(name, {}))
+            except (TypeError, ValueError):
+                arguments = dict(kwargs)
+            episode_sizes = sizes(arguments)
+            if not episode_sizes or not any(episode_sizes):
+                logger.debug("Zep %s call gave no episode size", getattr(method, "__name__", "?"))
+        usage.record_zep(operation, episode_sizes)
+    except Exception as error:
+        logger.warning("Zep usage recording failed: %s", type(error).__name__)
+
+
+def _recorded(
+    method: Callable[..., Any], operation: str, sizes: Callable[[dict], list[int]]
+) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(method):
+        @functools.wraps(method)
+        async def await_and_record(*args: Any, **kwargs: Any) -> Any:
+            result = await method(*args, **kwargs)
+            _record_call(method, operation, sizes, args, kwargs)
+            return result
+
+        wrapper: Callable[..., Any] = await_and_record
+    else:
+        @functools.wraps(method)
+        def call_and_record(*args: Any, **kwargs: Any) -> Any:
+            result = method(*args, **kwargs)
+            _record_call(method, operation, sizes, args, kwargs)
+            return result
+
+        wrapper = call_and_record
+
+    setattr(wrapper, _INSTRUMENTED, True)
+    return wrapper
+
+
+def instrument_zep_client(client: Any) -> Any:
+    """Record the client's direct episode and search calls per run. Idempotent; returns
+    the client."""
+
+    targets = (
+        ("graph", "add", "episode", _graph_add_sizes),
+        ("graph", "add_batch", "episode", _graph_add_batch_sizes),
+        ("graph", "search", "search", _no_episodes),
     )
+    for owner_name, method_name, operation, sizes in targets:
+        try:
+            owner = getattr(client, owner_name, None)
+            method = getattr(owner, method_name, None) if owner is not None else None
+            if method is None or getattr(method, _INSTRUMENTED, False):
+                continue
+            setattr(owner, method_name, _recorded(method, operation, sizes))
+        except Exception as error:
+            logger.warning("Zep usage hook not installed: %s", type(error).__name__)
+    return client
 
 
 def get_zep_client(api_key: str | None = None, timeout: float | None = None) -> Zep:
@@ -97,6 +222,9 @@ def is_retryable_zep_error(error: BaseException) -> bool:
     if isinstance(error, (ConnectionError, TimeoutError, OSError)):
         return True
     if isinstance(error, ZepApiError):
+        # Mirai app fork, 2026-11-24: an out-of-quota answer is never retried.
+        if quota_code(error) is not None:
+            return False
         status_code = error.status_code
         return status_code in {408, 429} or (
             status_code is not None and 500 <= status_code <= 599

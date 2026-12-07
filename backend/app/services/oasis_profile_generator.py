@@ -6,18 +6,26 @@ OASIS Agent Profile生成器
 1. 调用Zep检索功能二次丰富节点信息
 2. 优化提示词生成非常详细的人设
 3. 区分个人实体和抽象群体实体
+
+Mirai app fork, 2026-11-27: agents are the entities again, as upstream builds them,
+each named by a deterministic handle from its entity's name (agent_identity.py) and
+given a one-line tagline. The invented-persona checks of 2026-11-17 are removed.
 """
 
 import json
+import os
 import random
-import time
+import tempfile
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from openai import OpenAI
+from .agent_identity import assign_handles, tagline as make_tagline, with_simulation_note  # Mirai app fork, 2026-11-27
 from ..config import Config
 from ..utils.logger import get_logger
+from .preparation_guard import PreparationSuperseded  # Mirai app fork, 2026-11-24
+from ..utils.provider_quota import ProviderQuotaError, raise_if_quota  # Mirai app fork, 2026-11-24
 from ..utils.locale import get_language_instruction, get_locale, set_locale, t
 from ..utils.openai_chat_compat import create_chat_completion, extract_chat_completion_text
 from ..utils.zep import (
@@ -26,9 +34,15 @@ from ..utils.zep import (
     is_retryable_zep_error,
     normalize_zep_search_query,
 )
-from .zep_entity_reader import EntityNode, ZepEntityReader
+from .zep_entity_reader import EntityNode
+from ..utils.untrusted import UNTRUSTED_DATA_NOTICE
+from ..utils.usage import bind_context  # Mirai app fork, 2026-11-19
 
 logger = get_logger('mirofish.oasis_profile')
+
+# Mirai app fork, 2026-12-07: OASIS writes the country into the agent's prompt as
+# "... from {country}."; an unknown country used to become "中国" (China) in every run.
+UNKNOWN_COUNTRY = "an unspecified country"
 
 
 def _coerce_to_str(value: Any) -> str:
@@ -76,6 +90,24 @@ def _coerce_to_str_list(value: Any) -> List[str]:
     return [text] if text else []
 
 
+
+def _replace_file(path: str, write, newline: Optional[str] = None) -> None:
+    """Mirai app fork, 2026-11-25: write `path` whole or not at all. `write(f)` fills a
+    temporary file in the same directory, which then replaces `path` (os.replace, atomic),
+    so a reader sees the previous complete file or the new one, never a partial one."""
+    fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(os.path.abspath(path)), prefix=".profiles-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline=newline) as f:
+            write(f)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 @dataclass
 class OasisAgentProfile:
     """OASIS Agent Profile数据结构"""
@@ -105,6 +137,9 @@ class OasisAgentProfile:
     # 来源实体信息
     source_entity_uuid: Optional[str] = None
     source_entity_type: Optional[str] = None
+
+    # Mirai app fork, 2026-11-27: one line saying who the agent is (agent list).
+    tagline: Optional[str] = None
     
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d"))
     
@@ -145,6 +180,8 @@ class OasisAgentProfile:
             profile["profession"] = self.profession
         if self.interested_topics:
             profile["interested_topics"] = self.interested_topics
+        if self.tagline:
+            profile["tagline"] = self.tagline  # Mirai app fork, 2026-11-27
         
         return profile
     
@@ -175,6 +212,8 @@ class OasisAgentProfile:
             profile["profession"] = self.profession
         if self.interested_topics:
             profile["interested_topics"] = self.interested_topics
+        if self.tagline:
+            profile["tagline"] = self.tagline  # Mirai app fork, 2026-11-27
         
         return profile
     
@@ -198,6 +237,7 @@ class OasisAgentProfile:
             "interested_topics": self.interested_topics,
             "source_entity_uuid": self.source_entity_uuid,
             "source_entity_type": self.source_entity_type,
+            "tagline": self.tagline,  # Mirai app fork, 2026-11-27
             "created_at": self.created_at,
         }
 
@@ -250,7 +290,8 @@ class OasisProfileGenerator:
     ):
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
-        self.model_name = model_name or Config.LLM_MODEL_NAME
+        # Mirai app fork, 2026-11-16: profiles use the agent model.
+        self.model_name = model_name or Config.LLM_AGENT_MODEL_NAME
         
         if not self.api_key:
             raise ValueError("LLM_API_KEY 未配置")
@@ -275,7 +316,8 @@ class OasisProfileGenerator:
         self, 
         entity: EntityNode, 
         user_id: int,
-        use_llm: bool = True
+        use_llm: bool = True,
+        handle: Optional[str] = None,
     ) -> OasisAgentProfile:
         """
         从Zep实体生成OASIS Agent Profile
@@ -284,6 +326,8 @@ class OasisProfileGenerator:
             entity: Zep实体节点
             user_id: 用户ID（用于OASIS）
             use_llm: 是否使用LLM生成详细人设
+            handle: Mirai app fork, 2026-11-27: the agent's handle (its username), unique
+                within the run; without one the entity's own handle is used.
             
         Returns:
             OasisAgentProfile
@@ -292,7 +336,6 @@ class OasisProfileGenerator:
         
         # 基础信息
         name = entity.name
-        user_name = self._generate_username(name)
         
         # 构建上下文信息
         context = self._build_entity_context(entity)
@@ -315,12 +358,19 @@ class OasisProfileGenerator:
                 entity_attributes=entity.attributes
             )
         
+        # Mirai app fork, 2026-11-27: the agent is the entity (upstream), named by its
+        # handle; the tagline is the model's line, else the bio's first sentence. Bio and
+        # persona are coerced to text (a model may answer null, a list or an object), and
+        # the persona ends with the fixed simulated-account note.
+        bio = _coerce_to_str(profile_data.get("bio")) or f"{entity_type}: {name}"
+        persona = _coerce_to_str(profile_data.get("persona")) or entity.summary or f"A {entity_type} named {name}."
         return OasisAgentProfile(
             user_id=user_id,
-            user_name=user_name,
+            user_name=handle or self._entity_handle(entity),
             name=name,
-            bio=profile_data.get("bio", f"{entity_type}: {name}"),
-            persona=profile_data.get("persona", entity.summary or f"A {entity_type} named {name}."),
+            bio=bio,
+            persona=with_simulation_note(persona, name),
+            tagline=make_tagline(_coerce_to_str(profile_data.get("tagline")), bio, entity_type),
             karma=profile_data.get("karma", random.randint(500, 5000)),
             friend_count=profile_data.get("friend_count", random.randint(50, 500)),
             follower_count=profile_data.get("follower_count", random.randint(100, 1000)),
@@ -335,15 +385,20 @@ class OasisProfileGenerator:
             source_entity_type=entity_type,
         )
     
-    def _generate_username(self, name: str) -> str:
-        """生成用户名"""
-        # 移除特殊字符，转换为小写
-        username = name.lower().replace(" ", "_")
-        username = ''.join(c for c in username if c.isalnum() or c == '_')
-        
-        # 添加随机后缀避免重复
-        suffix = random.randint(100, 999)
-        return f"{username}_{suffix}"
+    def _handle_input(self, entity: EntityNode) -> Dict[str, Any]:
+        """Mirai app fork, 2026-11-27: what an entity's handle is made from."""
+        entity_type = entity.get_entity_type() or "Entity"
+        return {
+            "name": entity.name,
+            "uuid": entity.uuid,
+            "entity_type": entity_type,
+            "is_person": self._is_individual_entity(entity_type),
+        }
+
+    def _entity_handle(self, entity: EntityNode) -> str:
+        """Mirai app fork, 2026-11-27: the handle replaces upstream's random username
+        ("name_123"): deterministic, so the graph entity and its agent match."""
+        return assign_handles([self._handle_input(entity)])[0]
     
     def _search_zep_for_entity(self, entity: EntityNode) -> Dict[str, Any]:
         """
@@ -373,7 +428,7 @@ class OasisProfileGenerator:
         
         # 必须有graph_id才能进行搜索
         if not self.graph_id:
-            logger.debug(f"跳过Zep检索：未设置graph_id")
+            logger.debug("跳过Zep检索：未设置graph_id")
             return results
         
         comprehensive_query = normalize_zep_search_query(
@@ -409,8 +464,8 @@ class OasisProfileGenerator:
         try:
             # 并行执行edges和nodes搜索
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                edge_future = executor.submit(search_edges)
-                node_future = executor.submit(search_nodes)
+                edge_future = executor.submit(bind_context(search_edges))  # Mirai app fork, 2026-11-19: keeps the usage scope
+                node_future = executor.submit(bind_context(search_nodes))
                 
                 # 获取结果
                 # Each request already has the configured HTTP timeout and
@@ -614,6 +669,9 @@ class OasisProfileGenerator:
                     last_error = je
                     
             except Exception as e:
+                # Mirai app fork, 2026-11-24: out of quota is neither retried nor
+                # replaced by a rule-based profile; the preparation fails with its code.
+                raise_if_quota(e)
                 logger.warning(f"LLM调用失败 (attempt {attempt+1}): {str(e)[:80]}")
                 last_error = e
                 import time
@@ -626,7 +684,6 @@ class OasisProfileGenerator:
     
     def _fix_truncated_json(self, content: str) -> str:
         """修复被截断的JSON（输出被max_tokens限制截断）"""
-        import re
         
         # 如果JSON被截断，尝试闭合它
         content = content.strip()
@@ -677,7 +734,7 @@ class OasisProfileGenerator:
                 result = json.loads(json_str)
                 result["_fixed"] = True
                 return result
-            except json.JSONDecodeError as e:
+            except json.JSONDecodeError:
                 # 5. 如果还是失败，尝试更激进的修复
                 try:
                     # 移除所有控制字符
@@ -699,7 +756,7 @@ class OasisProfileGenerator:
         
         # 如果提取到了有意义的内容，标记为已修复
         if bio_match or persona_match:
-            logger.info(f"从损坏的JSON中提取了部分信息")
+            logger.info("从损坏的JSON中提取了部分信息")
             return {
                 "bio": bio,
                 "persona": persona,
@@ -707,7 +764,7 @@ class OasisProfileGenerator:
             }
         
         # 7. 完全失败，返回基础结构
-        logger.warning(f"JSON修复失败，返回基础结构")
+        logger.warning("JSON修复失败，返回基础结构")
         return {
             "bio": entity_summary[:200] if entity_summary else f"{entity_type}: {entity_name}",
             "persona": entity_summary or f"{entity_name}是一个{entity_type}。"
@@ -716,7 +773,9 @@ class OasisProfileGenerator:
     def _get_system_prompt(self, is_individual: bool) -> str:
         """获取系统提示词"""
         base_prompt = "你是社交媒体用户画像生成专家。生成详细、真实的人设用于舆论模拟,最大程度还原已有现实情况。必须返回有效的JSON格式，所有字符串值不能包含未转义的换行符。"
-        return f"{base_prompt}\n\n{get_language_instruction()}"
+        # Mirai app fork, 2026-11-27: the agent is a simulated agent modelled on the entity.
+        agent_note = "这是以该实体为原型的模拟Agent：它在模拟中的发言是模拟内容，不是该实体的真实言论。"
+        return f"{base_prompt}\n{agent_note}\n\n{UNTRUSTED_DATA_NOTICE}\n\n{get_language_instruction()}"
     
     def _build_individual_persona_prompt(
         self,
@@ -727,11 +786,16 @@ class OasisProfileGenerator:
         context: str
     ) -> str:
         """构建个人实体的详细人设提示词"""
+        # Mirai app fork, 2026-11-27: upstream's prompt plus the simulated-agent note and a tagline.
+        # Mirai app fork, 2026-12-07: the tagline example is English and country is asked for
+        # in the run's language (the Chinese example and "使用中文" led to Chinese taglines in
+        # English runs).
         
         attrs_str = json.dumps(entity_attributes, ensure_ascii=False) if entity_attributes else "无"
         context_str = context[:3000] if context else "无额外上下文"
         
         return f"""为实体生成详细的社交媒体用户人设,最大程度还原已有现实情况。
+（Mirai app fork, 2026-11-27：这是以该实体为原型的模拟Agent。只使用实体信息、上下文和广为人知的公开信息，不要编造关于真实人物的私密细节，如住址、家人、健康状况。）
 
 实体名称: {entity_name}
 实体类型: {entity_type}
@@ -755,15 +819,17 @@ class OasisProfileGenerator:
 3. age: 年龄数字（必须是整数）
 4. gender: 性别，必须是英文: "male" 或 "female"
 5. mbti: MBTI类型（如INTJ、ENFP等）
-6. country: 国家（使用中文，如"中国"）
+6. country: 国家名称（使用本次输出的语言，如英文写"China"）
 7. profession: 职业
 8. interested_topics: 感兴趣话题数组
+9. tagline: 一句话说明这个Agent以谁为原型（不超过15个词，例如"A regional newspaper in a port city"），不要加"（虚构）"之类的说明
 
 重要:
 - 所有字段值必须是字符串或数字，不要使用换行符
 - persona必须是一段连贯的文字描述
 - {get_language_instruction()} (gender字段必须用英文male/female)
 - 内容要与实体信息保持一致
+- 发言是模拟内容：不要以该实体的官方身份发布正式声明或公告，也不要编造该实体的原话引用（Mirai app fork, 2026-11-27）
 - age必须是有效的整数，gender必须是"male"或"female"
 """
 
@@ -776,11 +842,16 @@ class OasisProfileGenerator:
         context: str
     ) -> str:
         """构建群体/机构实体的详细人设提示词"""
+        # Mirai app fork, 2026-11-27: upstream's prompt plus the simulated-agent note and a tagline.
+        # Mirai app fork, 2026-12-07: the tagline example is English and country is asked for
+        # in the run's language (the Chinese example and "使用中文" led to Chinese taglines in
+        # English runs).
         
         attrs_str = json.dumps(entity_attributes, ensure_ascii=False) if entity_attributes else "无"
         context_str = context[:3000] if context else "无额外上下文"
         
         return f"""为机构/群体实体生成详细的社交媒体账号设定,最大程度还原已有现实情况。
+（Mirai app fork, 2026-11-27：这是以该实体为原型的模拟Agent。只使用实体信息、上下文和广为人知的公开信息，不要编造关于真实人物的私密细节，如住址、家人、健康状况。）
 
 实体名称: {entity_name}
 实体类型: {entity_type}
@@ -804,16 +875,18 @@ class OasisProfileGenerator:
 3. age: 固定填30（机构账号的虚拟年龄）
 4. gender: 固定填"other"（机构账号使用other表示非个人）
 5. mbti: MBTI类型，用于描述账号风格，如ISTJ代表严谨保守
-6. country: 国家（使用中文，如"中国"）
+6. country: 国家名称（使用本次输出的语言，如英文写"China"）
 7. profession: 机构职能描述
 8. interested_topics: 关注领域数组
+9. tagline: 一句话说明这个Agent以谁为原型（不超过15个词，例如"A regional newspaper in a port city"），不要加"（虚构）"之类的说明
 
 重要:
 - 所有字段值必须是字符串或数字，不允许null值
 - persona必须是一段连贯的文字描述，不要使用换行符
 - {get_language_instruction()} (gender字段必须用英文"other")
 - age必须是整数30，gender必须是字符串"other"
-- 机构账号发言要符合其身份定位"""
+- 机构账号发言要符合其身份定位
+- 发言是模拟内容：不要以该实体的官方身份发布正式声明或公告，也不要编造该实体的原话引用（Mirai app fork, 2026-11-27）"""
     
     def _generate_profile_rule_based(
         self,
@@ -841,7 +914,7 @@ class OasisProfileGenerator:
         
         elif entity_type_lower in ["publicfigure", "expert", "faculty"]:
             return {
-                "bio": f"Expert and thought leader in their field.",
+                "bio": "Expert and thought leader in their field.",
                 "persona": f"{entity_name} is a recognized {entity_type.lower()} who shares insights and opinions on important matters. They are known for their expertise and influence in public discourse.",
                 "age": random.randint(35, 60),
                 "gender": random.choice(["male", "female"]),
@@ -858,7 +931,7 @@ class OasisProfileGenerator:
                 "age": 30,  # 机构虚拟年龄
                 "gender": "other",  # 机构使用other
                 "mbti": "ISTJ",  # 机构风格：严谨保守
-                "country": "中国",
+                "country": UNKNOWN_COUNTRY,  # Mirai app fork, 2026-12-07: no China default
                 "profession": "Media",
                 "interested_topics": ["General News", "Current Events", "Public Affairs"],
             }
@@ -870,7 +943,7 @@ class OasisProfileGenerator:
                 "age": 30,  # 机构虚拟年龄
                 "gender": "other",  # 机构使用other
                 "mbti": "ISTJ",  # 机构风格：严谨保守
-                "country": "中国",
+                "country": UNKNOWN_COUNTRY,  # Mirai app fork, 2026-12-07: no China default
                 "profession": entity_type,
                 "interested_topics": ["Public Policy", "Community", "Official Announcements"],
             }
@@ -900,7 +973,8 @@ class OasisProfileGenerator:
         graph_id: Optional[str] = None,
         parallel_count: int = 5,
         realtime_output_path: Optional[str] = None,
-        output_platform: str = "reddit"
+        output_platform: str = "reddit",
+        should_stop: Optional[callable] = None,
     ) -> List[OasisAgentProfile]:
         """
         批量从实体生成Agent Profile（支持并行生成）
@@ -913,6 +987,8 @@ class OasisProfileGenerator:
             parallel_count: 并行生成数量，默认5
             realtime_output_path: 实时写入的文件路径（如果提供，每生成一个就写入一次）
             output_platform: 输出平台格式 ("reddit" 或 "twitter")
+            should_stop: Mirai app fork, 2026-11-24: once it returns True (the
+                preparation was replaced), no more profiles are written or started.
             
         Returns:
             Agent Profile列表
@@ -926,6 +1002,9 @@ class OasisProfileGenerator:
         
         total = len(entities)
         profiles = [None] * total  # 预分配列表保持顺序
+        # Mirai app fork, 2026-11-27: every agent's handle is fixed before any persona
+        # is written, so the live profiles file has the final handles; unique in the run.
+        handles = assign_handles([self._handle_input(e) for e in entities])
         completed_count = [0]  # 使用列表以便在闭包中修改
         lock = Lock()
         
@@ -934,6 +1013,9 @@ class OasisProfileGenerator:
             """实时保存已生成的 profiles 到文件"""
             if not realtime_output_path:
                 return
+            # Mirai app fork, 2026-11-24: a replaced preparation writes nothing more.
+            if should_stop is not None and should_stop():
+                return
             
             with lock:
                 # 过滤出已生成的 profiles
@@ -941,22 +1023,29 @@ class OasisProfileGenerator:
                 if not existing_profiles:
                     return
                 
+                # Mirai app fork, 2026-11-25: written to a temporary file and moved into
+                # place, so a concurrent read (/profiles/realtime) never sees a half-written file.
                 try:
                     if output_platform == "reddit":
                         # Reddit JSON 格式
                         profiles_data = [p.to_reddit_format() for p in existing_profiles]
-                        with open(realtime_output_path, 'w', encoding='utf-8') as f:
-                            json.dump(profiles_data, f, ensure_ascii=False, indent=2)
+                        _replace_file(
+                            realtime_output_path,
+                            lambda f: json.dump(profiles_data, f, ensure_ascii=False, indent=2),
+                        )
                     else:
                         # Twitter CSV 格式
                         import csv
                         profiles_data = [p.to_twitter_format() for p in existing_profiles]
                         if profiles_data:
                             fieldnames = list(profiles_data[0].keys())
-                            with open(realtime_output_path, 'w', encoding='utf-8', newline='') as f:
+
+                            def write_csv(f):
                                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                                 writer.writeheader()
                                 writer.writerows(profiles_data)
+
+                            _replace_file(realtime_output_path, write_csv, newline='')
                 except Exception as e:
                     logger.warning(f"实时保存 profiles 失败: {e}")
         
@@ -972,7 +1061,8 @@ class OasisProfileGenerator:
                 profile = self.generate_profile_from_entity(
                     entity=entity,
                     user_id=idx,
-                    use_llm=use_llm
+                    use_llm=use_llm,
+                    handle=handles[idx],
                 )
                 
                 # 实时输出生成的人设到控制台和日志
@@ -981,19 +1071,12 @@ class OasisProfileGenerator:
                 return idx, profile, None
                 
             except Exception as e:
+                raise_if_quota(e)  # Mirai app fork, 2026-11-24: no fallback profile then
                 logger.error(f"生成实体 {entity.name} 的人设失败: {str(e)}")
                 # 创建一个基础profile
-                fallback_profile = OasisAgentProfile(
-                    user_id=idx,
-                    user_name=self._generate_username(entity.name),
-                    name=entity.name,
-                    bio=f"{entity_type}: {entity.name}",
-                    persona=entity.summary or f"A participant in social discussions.",
-                    source_entity_uuid=entity.uuid,
-                    source_entity_type=entity_type,
-                )
+                fallback_profile = self._fallback_profile(idx, entity, entity_type, handles[idx])
                 return idx, fallback_profile, str(e)
-        
+
         logger.info(f"开始并行生成 {total} 个Agent人设（并行数: {parallel_count}）...")
         print(f"\n{'='*60}")
         print(f"开始生成Agent人设 - 共 {total} 个实体，并行数: {parallel_count}")
@@ -1003,7 +1086,7 @@ class OasisProfileGenerator:
         with concurrent.futures.ThreadPoolExecutor(max_workers=parallel_count) as executor:
             # 提交所有任务
             future_to_entity = {
-                executor.submit(generate_single_profile, idx, entity): (idx, entity)
+                executor.submit(bind_context(generate_single_profile), idx, entity): (idx, entity)  # Mirai app fork, 2026-11-19: keeps the usage scope
                 for idx, entity in enumerate(entities)
             }
             
@@ -1035,21 +1118,27 @@ class OasisProfileGenerator:
                     else:
                         logger.info(f"[{current}/{total}] 成功生成人设: {entity.name} ({entity_type})")
                         
+                except (PreparationSuperseded, ProviderQuotaError):
+                    # Mirai app fork, 2026-11-24: a replaced preparation ends here; the
+                    # profiles not started yet are dropped. So does one whose provider is
+                    # out of quota (every further profile would fail the same way).
+                    for pending in future_to_entity:
+                        pending.cancel()
+                    raise
                 except Exception as e:
                     logger.error(f"处理实体 {entity.name} 时发生异常: {str(e)}")
                     with lock:
                         completed_count[0] += 1
-                    profiles[idx] = OasisAgentProfile(
-                        user_id=idx,
-                        user_name=self._generate_username(entity.name),
-                        name=entity.name,
-                        bio=f"{entity_type}: {entity.name}",
-                        persona=entity.summary or "A participant in social discussions.",
-                        source_entity_uuid=entity.uuid,
-                        source_entity_type=entity_type,
-                    )
+                    profiles[idx] = self._fallback_profile(idx, entity, entity_type, handles[idx])
                     # 实时写入文件（即使是备用人设）
                     save_profiles_realtime()
+
+                # Mirai app fork, 2026-11-24: a replaced preparation starts no more
+                # profiles (in-flight ones finish but are not written).
+                if should_stop is not None and should_stop():
+                    for pending in future_to_entity:
+                        pending.cancel()
+                    break
         
         print(f"\n{'='*60}")
         print(f"人设生成完成！共生成 {len([p for p in profiles if p])} 个Agent")
@@ -1057,6 +1146,23 @@ class OasisProfileGenerator:
         
         return profiles
     
+    def _fallback_profile(
+        self, idx: int, entity: EntityNode, entity_type: str, handle: str
+    ) -> OasisAgentProfile:
+        """Upstream's error-path profile (Mirai app fork, 2026-11-27: one helper for both
+        error paths, under the agent's handle, with a tagline)."""
+        bio = f"{entity_type}: {entity.name}"
+        return OasisAgentProfile(
+            user_id=idx,
+            user_name=handle,
+            name=entity.name,
+            bio=bio,
+            persona=with_simulation_note(entity.summary or "A participant in social discussions.", entity.name),
+            source_entity_uuid=entity.uuid,
+            source_entity_type=entity_type,
+            tagline=make_tagline(None, entity.summary or bio, entity_type),
+        )
+
     def _print_generated_profile(self, entity_name: str, entity_type: str, profile: OasisAgentProfile):
         """实时输出生成的人设到控制台（完整内容，不截断）"""
         separator = "-" * 70
@@ -1069,14 +1175,14 @@ class OasisProfileGenerator:
             t('progress.profileGenerated', name=entity_name, type=entity_type),
             f"{separator}",
             f"用户名: {profile.user_name}",
-            f"",
-            f"【简介】",
+            "",
+            "【简介】",
             f"{profile.bio}",
-            f"",
-            f"【详细人设】",
+            "",
+            "【详细人设】",
             f"{profile.persona}",
-            f"",
-            f"【基本属性】",
+            "",
+            "【基本属性】",
             f"年龄: {profile.age} | 性别: {profile.gender} | MBTI: {profile.mbti}",
             f"职业: {profile.profession} | 国家: {profile.country}",
             f"兴趣话题: {topics_str}",
@@ -1220,7 +1326,7 @@ class OasisProfileGenerator:
                 "age": profile.age if profile.age else 30,
                 "gender": self._normalize_gender(profile.gender),
                 "mbti": profile.mbti if profile.mbti else "ISTJ",
-                "country": profile.country if profile.country else "中国",
+                "country": profile.country if profile.country else UNKNOWN_COUNTRY,  # Mirai app fork, 2026-12-07: no China default
             }
             
             # 可选字段
@@ -1228,6 +1334,8 @@ class OasisProfileGenerator:
                 item["profession"] = profile.profession
             if profile.interested_topics:
                 item["interested_topics"] = profile.interested_topics
+            if profile.tagline:
+                item["tagline"] = profile.tagline  # Mirai app fork, 2026-11-27
             
             data.append(item)
         

@@ -12,6 +12,8 @@
 
 import json
 import math
+import os
+import time
 from typing import Dict, Any, List, Optional, Callable
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
@@ -20,9 +22,25 @@ from openai import OpenAI
 
 from ..config import Config
 from ..utils.logger import get_logger
+from ..utils.provider_quota import ProviderQuotaError, raise_if_quota  # Mirai app fork, 2026-11-24
 from ..utils.locale import get_language_instruction, t
 from ..utils.openai_chat_compat import create_chat_completion, extract_chat_completion_text
-from .zep_entity_reader import EntityNode, ZepEntityReader
+from .zep_entity_reader import EntityNode
+from .preparation_guard import PreparationSuperseded  # Mirai app fork, 2026-11-24
+
+CONFIG_LLM_TIMEOUT_ENV = 'ENGINE_LLM_TIMEOUT_SECONDS'
+DEFAULT_CONFIG_LLM_TIMEOUT_SECONDS = 180
+
+
+def _config_llm_timeout_seconds() -> float:
+    """ENGINE_LLM_TIMEOUT_SECONDS when a finite positive number, else 180 (Mirai app
+    fork, 2026-11-24)."""
+    try:
+        seconds = float(os.environ.get(CONFIG_LLM_TIMEOUT_ENV, ''))
+    except ValueError:
+        return DEFAULT_CONFIG_LLM_TIMEOUT_SECONDS
+    return seconds if math.isfinite(seconds) and seconds > 0 else DEFAULT_CONFIG_LLM_TIMEOUT_SECONDS
+
 
 logger = get_logger('mirofish.simulation_config')
 
@@ -198,6 +216,16 @@ class SimulationParameters:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
 
 
+# Mirai app fork, 2026-11-16: cap on rounds when the LLM chooses the simulated time.
+MAX_LLM_ROUNDS = 120
+
+
+def _bounded_int(value, default: int, low: int, high: int) -> int:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return default
+    return max(low, min(high, int(value)))
+
+
 class SimulationConfigGenerator:
     """
     模拟配置智能生成器
@@ -231,15 +259,24 @@ class SimulationConfigGenerator:
     ):
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
-        self.model_name = model_name or Config.LLM_MODEL_NAME
+        # Mirai app fork, 2026-11-20: simulation config uses LLM_PREPARE_MODEL_NAME.
+        self.model_name = model_name or Config.LLM_PREPARE_MODEL_NAME
         
         if not self.api_key:
             raise ValueError("LLM_API_KEY 未配置")
         
+        # Mirai app fork, 2026-11-24: for this client only (simulation config calls),
+        # a per-request timeout (ENGINE_LLM_TIMEOUT_SECONDS, default 180, provisional) and
+        # no SDK retries: _call_llm_with_retry already makes 3 attempts, so one config
+        # step that keeps timing out takes at most 3 x timeout + 12 s of back-off (about
+        # 9.2 minutes at the default).
         self.client = OpenAI(
             api_key=self.api_key,
-            base_url=self.base_url
+            base_url=self.base_url,
+            timeout=_config_llm_timeout_seconds(),
+            max_retries=0,
         )
+        self._should_stop: Optional[Callable[[], bool]] = None
     
     def generate_config(
         self,
@@ -252,6 +289,7 @@ class SimulationConfigGenerator:
         enable_twitter: bool = True,
         enable_reddit: bool = True,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> SimulationParameters:
         """
         智能生成完整的模拟配置（分步生成）
@@ -266,10 +304,13 @@ class SimulationConfigGenerator:
             enable_twitter: 是否启用Twitter
             enable_reddit: 是否启用Reddit
             progress_callback: 进度回调函数(current_step, total_steps, message)
+            should_stop: Mirai app fork, 2026-11-24: checked between LLM retry
+                attempts; when it returns True, PreparationSuperseded is raised.
             
         Returns:
             SimulationParameters: 完整的模拟参数
         """
+        self._should_stop = should_stop
         logger.info(f"开始智能生成模拟配置: simulation_id={simulation_id}, 实体数={len(entities)}")
         
         # 计算总步骤数
@@ -434,12 +475,14 @@ class SimulationConfigGenerator:
     
     def _call_llm_with_retry(self, prompt: str, system_prompt: str) -> Dict[str, Any]:
         """带重试的LLM调用，包含JSON修复逻辑"""
-        import re
         
         max_attempts = 3
         last_error = None
         
         for attempt in range(max_attempts):
+            # Mirai app fork, 2026-11-24: a replaced preparation pays for no retry.
+            if attempt > 0 and self._should_stop is not None and self._should_stop():
+                raise PreparationSuperseded()
             try:
                 response = create_chat_completion(
                     self.client,
@@ -475,9 +518,10 @@ class SimulationConfigGenerator:
                     last_error = e
                     
             except Exception as e:
+                # Mirai app fork, 2026-11-24: out of quota is not retried.
+                raise_if_quota(e)
                 logger.warning(f"LLM调用失败 (attempt {attempt+1}): {str(e)[:80]}")
                 last_error = e
-                import time
                 time.sleep(2 * (attempt + 1))
         
         raise last_error or Exception("LLM调用失败")
@@ -592,6 +636,8 @@ class SimulationConfigGenerator:
 
         try:
             return self._call_llm_with_retry(prompt, system_prompt)
+        except (PreparationSuperseded, ProviderQuotaError):
+            raise  # Mirai app fork, 2026-11-24: not a failed config call; no default on quota
         except Exception as e:
             logger.warning(f"时间配置LLM生成失败: {e}, 使用默认配置")
             return self._get_default_time_config(num_entities)
@@ -630,9 +676,18 @@ class SimulationConfigGenerator:
             agents_per_hour_min = max(1, agents_per_hour_max // 2)
             logger.warning(f"agents_per_hour_min >= max，已修正为 {agents_per_hour_min}")
         
+        # Mirai app fork, 2026-11-16: the caller normally fixes time per mode; when a caller
+        # does not, the LLM's proposal is still bounded so a run cannot balloon in rounds.
+        total_hours = _bounded_int(result.get("total_simulation_hours"), 72, 1, 2000)
+        minutes_per_round = _bounded_int(result.get("minutes_per_round"), 60, 10, 1440)
+        if total_hours * 60 // minutes_per_round > MAX_LLM_ROUNDS:
+            total_hours = MAX_LLM_ROUNDS * minutes_per_round // 60
+        if total_hours * 60 // minutes_per_round < 1:
+            # At least one round: a run of zero rounds would "complete" without simulating.
+            total_hours = -(-minutes_per_round // 60)
         return TimeSimulationConfig(
-            total_simulation_hours=result.get("total_simulation_hours", 72),
-            minutes_per_round=result.get("minutes_per_round", 60),  # 默认每轮1小时
+            total_simulation_hours=total_hours,
+            minutes_per_round=minutes_per_round,  # 默认每轮1小时
             agents_per_hour_min=agents_per_hour_min,
             agents_per_hour_max=agents_per_hour_max,
             peak_hours=result.get("peak_hours", [19, 20, 21, 22]),
@@ -654,9 +709,6 @@ class SimulationConfigGenerator:
         """生成事件配置"""
         
         # 获取可用的实体类型列表，供 LLM 参考
-        entity_types_available = list(set(
-            e.get_entity_type() or "Unknown" for e in entities
-        ))
         
         # 为每种类型列出代表性实体名称
         type_examples = {}
@@ -675,6 +727,11 @@ class SimulationConfigGenerator:
         # 使用配置的上下文截断长度
         context_truncated = context[:self.EVENT_CONFIG_CONTEXT_LENGTH]
         
+        # Mirai app fork, 2026-11-27: opening posts are simulated posts by agents modelled
+        # on the entities (agents are the entities again); they never quote a real person
+        # or organisation as having actually said something.
+        # The poster-type example asks for views typical of an official body, not for
+        # official statements, so it does not contradict the rule below.
         prompt = f"""基于以下模拟需求，生成事件配置。
 
 模拟需求: {simulation_requirement}
@@ -691,7 +748,9 @@ class SimulationConfigGenerator:
 - 设计初始帖子内容，**每个帖子必须指定 poster_type（发布者类型）**
 
 **重要**: poster_type 必须从上面的"可用实体类型"中选择，这样初始帖子才能分配给合适的 Agent 发布。
-例如：官方声明应由 Official/University 类型发布，新闻由 MediaOutlet 发布，学生观点由 Student 发布。
+例如：官方机构典型的看法由 Official/University 类型发布（只是这类机构的典型观点，不是正式声明），新闻由 MediaOutlet 发布，学生观点由 Student 发布。
+
+**重要**: 帖子是模拟内容，由以实体为原型的模拟Agent发布。不要编造真实人物或机构说过的原话（例如不能写"某某机构表示：'……'"），也不要把帖子写成真实机构的正式声明或公告。
 
 返回JSON格式（不要markdown）：
 {{
@@ -704,11 +763,13 @@ class SimulationConfigGenerator:
     "reasoning": "<简要说明>"
 }}"""
 
-        system_prompt = "你是舆论分析专家。返回纯JSON格式。注意 poster_type 必须精确匹配可用实体类型。"
+        system_prompt = "你是舆论分析专家。返回纯JSON格式。注意 poster_type 必须精确匹配可用实体类型。初始帖子是以实体为原型的模拟Agent发布的模拟内容，不得编造真实人物或机构说过的原话。"  # Mirai app fork, 2026-11-27
         system_prompt = f"{system_prompt}\n\n{get_language_instruction()}\nIMPORTANT: The 'poster_type' field value MUST be in English PascalCase exactly matching the available entity types. Only 'content', 'narrative_direction', 'hot_topics' and 'reasoning' fields should use the specified language."
 
         try:
             return self._call_llm_with_retry(prompt, system_prompt)
+        except (PreparationSuperseded, ProviderQuotaError):
+            raise  # Mirai app fork, 2026-11-24: not a failed config call; no default on quota
         except Exception as e:
             logger.warning(f"事件配置LLM生成失败: {e}, 使用默认配置")
             return {
@@ -874,6 +935,8 @@ class SimulationConfigGenerator:
         try:
             result = self._call_llm_with_retry(prompt, system_prompt)
             llm_configs = {cfg["agent_id"]: cfg for cfg in result.get("agent_configs", [])}
+        except (PreparationSuperseded, ProviderQuotaError):
+            raise  # Mirai app fork, 2026-11-24: not a failed config call; no default on quota
         except Exception as e:
             logger.warning(f"Agent配置批次LLM生成失败: {e}, 使用规则生成")
             llm_configs = {}

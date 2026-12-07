@@ -7,26 +7,33 @@ import os
 import sys
 import json
 import time
-import asyncio
 import threading
 import subprocess
 import signal
 import atexit
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from queue import Queue
 
-from ..config import Config
 from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale
+from ..utils.safe_paths import is_safe_id, require_safe_id
+from ..utils.provider_quota import (  # Mirai app fork, 2026-11-24
+    QUOTA_MARKER_ENV,
+    QUOTA_MARKER_FILE,
+    clear_quota_marker,
+    quota_code,
+    read_quota_marker,
+)
 from ..utils.zep import (
     ZEP_HTTP_REQUEST_TIMEOUT_SECONDS,
     ZEP_INGESTION_WAIT_TIMEOUT_SECONDS,
 )
 from .zep_graph_memory_updater import ZepGraphMemoryManager
-from .simulation_ipc import SimulationIPCClient, CommandType, IPCResponse
+from .simulation_ipc import SimulationIPCClient
+from ..utils.usage import bind_context, subprocess_env as usage_subprocess_env  # Mirai app fork, 2026-11-19
 
 logger = get_logger('mirofish.simulation_runner')
 
@@ -148,6 +155,9 @@ class SimulationRunState:
     
     # 错误信息
     error: Optional[str] = None
+    # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA when the run failed because a
+    # provider is out of quota, else None.
+    error_code: Optional[str] = None
     
     # 进程ID（用于停止）
     process_pid: Optional[int] = None
@@ -190,6 +200,7 @@ class SimulationRunState:
             "updated_at": self.updated_at,
             "completed_at": self.completed_at,
             "error": self.error,
+            "error_code": self.error_code,
             "process_pid": self.process_pid,
         }
     
@@ -251,6 +262,7 @@ class SimulationRunner:
         simulation_id: str,
         runner_status: RunnerStatus,
         error: str | None = None,
+        error_code: str | None = None,
     ) -> None:
         """Keep persisted simulation metadata aligned with run_state.json."""
 
@@ -273,6 +285,7 @@ class SimulationRunner:
                 return
             simulation.status = status
             simulation.error = error
+            simulation.error_code = error_code  # Mirai app fork, 2026-11-24
             manager._save_simulation_state(simulation)
         except Exception as sync_error:
             # state.json is a secondary projection. Never let a projection
@@ -286,8 +299,15 @@ class SimulationRunner:
             )
     
     @classmethod
+    def _sim_dir(cls, simulation_id: str) -> str:
+        """Mirai app fork, 2026-11-20 (security): the id must be safe (utils/safe_paths)."""
+        return os.path.join(cls.RUN_STATE_DIR, require_safe_id(simulation_id, 'simulation_id'))
+
+    @classmethod
     def get_run_state(cls, simulation_id: str) -> Optional[SimulationRunState]:
         """获取运行状态"""
+        if not is_safe_id(simulation_id):
+            return None
         if simulation_id in cls._run_states:
             return cls._run_states[simulation_id]
         
@@ -300,7 +320,7 @@ class SimulationRunner:
     @classmethod
     def _load_run_state(cls, simulation_id: str) -> Optional[SimulationRunState]:
         """从文件加载运行状态"""
-        state_file = os.path.join(cls.RUN_STATE_DIR, simulation_id, "run_state.json")
+        state_file = os.path.join(cls._sim_dir(simulation_id), "run_state.json")
         if not os.path.exists(state_file):
             return None
         
@@ -330,6 +350,7 @@ class SimulationRunner:
                 updated_at=data.get("updated_at", datetime.now().isoformat()),
                 completed_at=data.get("completed_at"),
                 error=data.get("error"),
+                error_code=data.get("error_code"),
                 process_pid=data.get("process_pid"),
             )
             
@@ -356,7 +377,7 @@ class SimulationRunner:
     @classmethod
     def _save_run_state(cls, state: SimulationRunState):
         """保存运行状态到文件"""
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, state.simulation_id)
+        sim_dir = cls._sim_dir(state.simulation_id)
         os.makedirs(sim_dir, exist_ok=True)
         state_file = os.path.join(sim_dir, "run_state.json")
         
@@ -390,11 +411,11 @@ class SimulationRunner:
             SimulationRunState
         """
         # 加载模拟配置
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         config_path = os.path.join(sim_dir, "simulation_config.json")
         
         if not os.path.exists(config_path):
-            raise ValueError(f"模拟配置不存在，请先调用 /prepare 接口")
+            raise ValueError("模拟配置不存在，请先调用 /prepare 接口")
         
         with open(config_path, 'r', encoding='utf-8') as f:
             config = json.load(f)
@@ -518,6 +539,10 @@ class SimulationRunner:
                 sys.executable,  # Python解释器
                 script_path,
                 "--config", config_path,  # 使用完整配置文件路径
+                # Mirai app fork, 2026-11-16: exit after the last round instead
+                # of waiting for interview commands, so the run reaches COMPLETED and no
+                # process outlives it. Questions to agents afterwards use stored data.
+                "--no-wait",
             ]
             
             # 如果指定了最大轮数，添加到命令行参数
@@ -533,6 +558,14 @@ class SimulationRunner:
             env = os.environ.copy()
             env['PYTHONUTF8'] = '1'  # Python 3.7+ 支持，让所有 open() 默认使用 UTF-8
             env['PYTHONIOENCODING'] = 'utf-8'  # 确保 stdout/stderr 使用 UTF-8
+            # Mirai app fork, 2026-11-19: the run's usage scope
+            # (MIROFISH_USAGE_RUN / MIROFISH_USAGE_PURPOSE=simulation), or none.
+            usage_subprocess_env(env)
+            # Mirai app fork, 2026-11-24: the subprocess records a provider quota error
+            # here before it exits (utils/provider_quota.py); a file from an earlier run of
+            # this simulation is removed first.
+            clear_quota_marker(sim_dir)
+            env[QUOTA_MARKER_ENV] = os.path.join(sim_dir, QUOTA_MARKER_FILE)
             
             # 设置工作目录为模拟目录（数据库等文件会生成在此）
             # 使用 start_new_session=True 创建新的进程组，确保可以通过 os.killpg 终止所有子进程
@@ -552,7 +585,7 @@ class SimulationRunner:
             current_locale = get_locale()
 
             monitor_thread = threading.Thread(
-                target=cls._monitor_simulation,
+                target=bind_context(cls._monitor_simulation),  # Mirai app fork, 2026-11-19: keeps the usage scope
                 args=(simulation_id, current_locale),
                 daemon=True
             )
@@ -620,7 +653,7 @@ class SimulationRunner:
     def _monitor_simulation(cls, simulation_id: str, locale: str = 'zh'):
         """监控模拟进程，解析动作日志"""
         set_locale(locale)
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         
         # 新的日志结构：分平台的动作日志
         twitter_actions_log = os.path.join(sim_dir, "twitter", "actions.jsonl")
@@ -687,7 +720,13 @@ class SimulationRunner:
                         else RunnerStatus.COMPLETED
                     )
                     error_message = None
-                    if not manual_stop and monitor_error is not None:
+                    # Mirai app fork, 2026-11-24: a run the subprocess ended on a
+                    # provider quota error fails with that code, whatever its exit code.
+                    error_code = None if manual_stop else read_quota_marker(sim_dir)
+                    if error_code is not None:
+                        desired_status = RunnerStatus.FAILED
+                        error_message = "the run stopped: a provider is out of quota"
+                    elif not manual_stop and monitor_error is not None:
                         desired_status = RunnerStatus.FAILED
                         error_message = str(monitor_error)
                     elif not manual_stop and exit_code != 0:
@@ -728,15 +767,20 @@ class SimulationRunner:
                             logger.error(f"停止图谱记忆更新器失败: {error}")
                             desired_status = RunnerStatus.FAILED
                             error_message = f"Zep图谱写入未完整完成: {error}"
+                            error_code = error_code or quota_code(error)  # Mirai app fork, 2026-11-24
 
+                    if desired_status != RunnerStatus.FAILED:
+                        error_code = None
                     state.runner_status = desired_status
                     state.error = error_message
+                    state.error_code = error_code
                     state.completed_at = datetime.now().isoformat()
                     cls._save_run_state(state)
                     cls._sync_simulation_status(
                         simulation_id,
                         desired_status,
                         error_message,
+                        error_code,
                     )
                     if desired_status == RunnerStatus.COMPLETED:
                         logger.info(f"模拟完成: {simulation_id}")
@@ -888,7 +932,7 @@ class SimulationRunner:
         Returns:
             True 如果所有启用的平台都已完成
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, state.simulation_id)
+        sim_dir = cls._sim_dir(state.simulation_id)
         twitter_log = os.path.join(sim_dir, "twitter", "actions.jsonl")
         reddit_log = os.path.join(sim_dir, "reddit", "actions.jsonl")
         
@@ -1172,7 +1216,7 @@ class SimulationRunner:
         Returns:
             完整的动作列表（按时间戳排序，新的在前）
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         actions = []
         
         # 读取 Twitter 动作文件（根据文件路径自动设置 platform 为 twitter）
@@ -1384,9 +1428,8 @@ class SimulationRunner:
         Returns:
             清理结果信息
         """
-        import shutil
         
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         
         if not os.path.exists(sim_dir):
             return {"success": True, "message": "模拟目录不存在，无需清理"}
@@ -1647,7 +1690,7 @@ class SimulationRunner:
         Returns:
             True 表示环境存活，False 表示环境已关闭
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         if not os.path.exists(sim_dir):
             return False
 
@@ -1665,7 +1708,7 @@ class SimulationRunner:
         Returns:
             状态详情字典，包含 status, twitter_available, reddit_available, timestamp
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         status_file = os.path.join(sim_dir, "env_status.json")
         
         default_status = {
@@ -1719,7 +1762,7 @@ class SimulationRunner:
             ValueError: 模拟不存在或环境未运行
             TimeoutError: 等待响应超时
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         if not os.path.exists(sim_dir):
             raise ValueError(f"模拟不存在: {simulation_id}")
 
@@ -1781,7 +1824,7 @@ class SimulationRunner:
             ValueError: 模拟不存在或环境未运行
             TimeoutError: 等待响应超时
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         if not os.path.exists(sim_dir):
             raise ValueError(f"模拟不存在: {simulation_id}")
 
@@ -1838,7 +1881,7 @@ class SimulationRunner:
         Returns:
             全局采访结果字典
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         if not os.path.exists(sim_dir):
             raise ValueError(f"模拟不存在: {simulation_id}")
 
@@ -1891,7 +1934,7 @@ class SimulationRunner:
         Returns:
             操作结果字典
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         if not os.path.exists(sim_dir):
             raise ValueError(f"模拟不存在: {simulation_id}")
         
@@ -2002,7 +2045,7 @@ class SimulationRunner:
         Returns:
             Interview历史记录列表
         """
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
+        sim_dir = cls._sim_dir(simulation_id)
         
         results = []
         

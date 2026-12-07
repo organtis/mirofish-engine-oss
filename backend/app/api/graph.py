@@ -7,15 +7,24 @@ import os
 import re
 import traceback
 import threading
+import time
 from contextlib import ExitStack, nullcontext
 from flask import request, jsonify
+from openai import APITimeoutError  # Mirai app fork, 2026-11-29
 from zep_cloud import NotFoundError
 
 from . import graph_bp
 from ..config import Config
 from ..services.ontology_generator import OntologyGenerator
 from ..services.graph_builder import BatchSubmission, GraphBuilderService
+from ..services.graph_snapshot import build_snapshot
 from ..services.text_processor import TextProcessor
+from ..services.source_ingest import (
+    SourceValidationError,
+    chunk_sources,
+    document_text,
+    parse_sources,
+)
 from ..utils.file_parser import FileParser
 from ..utils.logger import get_logger
 from ..utils.locale import t, get_locale, set_locale
@@ -23,9 +32,14 @@ from ..utils.zep_lifecycle import get_graph_readers, graph_lifecycle_lock
 from ..models.task import TaskManager, TaskStatus
 from ..models.project import ProjectManager, ProjectStatus
 from ..services.simulation_manager import SimulationManager
+from ..services import project_data_cleanup  # Mirai app fork, 2026-11-20 (privacy)
 from ..services.simulation_runner import SimulationRunner, RunnerStatus
 from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..utils.llm_client import LLMResponseError
+from ..utils.llm_limits import ontology_deadline_seconds  # Mirai app fork, 2026-11-29
+from ..utils.request_clock import accepted_at  # Mirai app fork, 2026-12-07
+from ..utils.provider_quota import error_code_fields, quota_code  # Mirai app fork, 2026-11-24
+from ..utils.usage import bind_context  # Mirai app fork, 2026-11-19
 
 # 获取日志器
 logger = get_logger('mirofish.api')
@@ -154,8 +168,15 @@ def list_projects():
     列出所有项目
     """
     limit = request.args.get('limit', 50, type=int)
-    projects = ProjectManager.list_projects(limit=limit)
-    
+    # Mirai app fork, 2026-11-29: `name` keeps only projects with exactly that name,
+    # before the limit, so a caller finds its run's project however many newer ones
+    # exist.
+    name = request.args.get('name')
+    if name is None:
+        projects = ProjectManager.list_projects(limit=limit)
+    else:
+        projects = [p for p in ProjectManager.list_projects(limit=None) if p.name == name][:limit]
+
     return jsonify({
         "success": True,
         "data": [p.to_dict() for p in projects],
@@ -173,8 +194,28 @@ def _delete_project_impl(project_id: str):
     """
     删除项目
     """
+    # Mirai app fork, 2026-11-20 (privacy): the project's simulation and report
+    # folders go with it (project_data_cleanup). A running simulation blocks the delete
+    # (409, the caller stops it and retries); an already deleted project still has its
+    # leftovers removed before the 404, so a repeated delete converges.
+    if not project_data_cleanup.is_safe_id(project_id):
+        return jsonify({
+            "success": False,
+            "error": t('api.projectNotFound', id=project_id)
+        }), 404
+    simulation_ids = project_data_cleanup.find_project_simulations(project_id)
+    running = project_data_cleanup.active_simulations(simulation_ids)
+    if running:
+        return jsonify({
+            "success": False,
+            "error": f"Simulation still running: {', '.join(running)}"
+        }), 409
     project = ProjectManager.get_project(project_id)
     if not project:
+        try:
+            project_data_cleanup.delete_project_runs(project_id, simulation_ids)
+        except project_data_cleanup.SimulationBusyError as error:
+            return jsonify({"success": False, "error": str(error)}), 409
         return jsonify({
             "success": False,
             "error": t('api.projectNotFound', id=project_id)
@@ -190,12 +231,26 @@ def _delete_project_impl(project_id: str):
         graph_lifecycle_lock(graph_id) if graph_id else nullcontext()
     )
     with graph_guard:
+        # Simulations are found again under the lock (one created since the first look
+        # goes too), and checked before anything is deleted: a 409 deletes nothing.
+        simulation_ids = project_data_cleanup.find_project_simulations(project_id)
+        running = project_data_cleanup.active_simulations(simulation_ids)
+        if running:
+            return jsonify({
+                "success": False,
+                "error": f"Simulation still running: {', '.join(running)}"
+            }), 409
         try:
             _delete_cloud_graph_if_present(graph_id)
         except GraphInUseError as error:
             return jsonify({"success": False, "error": str(error)}), 409
         # The local reference remains protected until it is removed, so a new
-        # simulation cannot claim the just-deleted graph in between.
+        # simulation cannot claim the just-deleted graph in between. Runs go before
+        # the project: a failure part-way leaves the project for the retry to find.
+        try:
+            project_data_cleanup.delete_project_runs(project_id, simulation_ids)
+        except project_data_cleanup.SimulationBusyError as error:
+            return jsonify({"success": False, "error": str(error)}), 409
         success = ProjectManager.delete_project(project_id)
     
     if not success:
@@ -290,17 +345,39 @@ def generate_ontology():
             }
         }
     """
+    # Mirai app fork, 2026-11-29: the whole request keeps to a deadline
+    # (ENGINE_ONTOLOGY_DEADLINE_SECONDS, default 540), under the caller's 660 s wait.
+    # 2026-12-07: measured from when the server queued the request, so time spent waiting
+    # for a free thread counts (app/utils/request_clock.py); the view start without one.
+    started = accepted_at()
+    if started is None:
+        started = time.monotonic()
     project = None
     try:
         logger.info("=== 开始生成本体定义 ===")
         
         # 获取参数
-        simulation_requirement = request.form.get('simulation_requirement', '')
-        project_name = request.form.get('project_name', 'Unnamed Project')
-        additional_context = request.form.get('additional_context', '')
+        # Mirai app fork, 2026-11-16: a JSON body carries research sources with their
+        # url and date instead of uploaded files (see MODIFICATIONS.md).
+        json_body = request.get_json(silent=True) if request.is_json else None
+        if request.is_json and not isinstance(json_body, dict):
+            return jsonify({"success": False, "error": "JSON body must be an object"}), 400
+        form = json_body if json_body is not None else request.form
+        simulation_requirement = form.get('simulation_requirement', '')
+        project_name = form.get('project_name', 'Unnamed Project')
+        additional_context = form.get('additional_context', '')
+        if not all(
+            isinstance(v, str)
+            for v in (simulation_requirement, project_name, additional_context)
+        ):
+            return jsonify({
+                "success": False,
+                "error": "simulation_requirement, project_name and additional_context must be strings",
+            }), 400
         
         logger.debug(f"项目名称: {project_name}")
-        logger.debug(f"模拟需求: {simulation_requirement[:100]}...")
+        # Mirai app fork, 2026-11-16: log the length, not the scenario text.
+        logger.debug(f"模拟需求: [{len(simulation_requirement)} chars]")
         
         if not simulation_requirement:
             return jsonify({
@@ -308,13 +385,21 @@ def generate_ontology():
                 "error": t('api.requireSimulationRequirement')
             }), 400
         
-        # 获取上传的文件
-        uploaded_files = request.files.getlist('files')
-        if not uploaded_files or all(not f.filename for f in uploaded_files):
-            return jsonify({
-                "success": False,
-                "error": t('api.requireFileUpload')
-            }), 400
+        json_sources = None
+        uploaded_files = []
+        if json_body is not None:
+            try:
+                json_sources = parse_sources(json_body.get('sources'))
+            except SourceValidationError as error:
+                return jsonify({"success": False, "error": str(error)}), 400
+        else:
+            # 获取上传的文件
+            uploaded_files = request.files.getlist('files')
+            if not uploaded_files or all(not f.filename for f in uploaded_files):
+                return jsonify({
+                    "success": False,
+                    "error": t('api.requireFileUpload')
+                }), 400
         
         # 创建项目
         project = ProjectManager.create_project(name=project_name)
@@ -324,7 +409,18 @@ def generate_ontology():
         # 保存文件并提取文本
         document_texts = []
         all_text = ""
-        
+
+        if json_sources is not None:
+            ProjectManager.save_sources(project.project_id, json_sources)
+            for source in json_sources:
+                text = document_text(source)
+                document_texts.append(text)
+                all_text += f"\n\n{text}"
+                project.files.append({
+                    "filename": f"source-{source['number']}",
+                    "size": len(source["text"]),
+                })
+
         for file in uploaded_files:
             if file and file.filename and allowed_file(file.filename):
                 # 保存文件到项目目录
@@ -362,7 +458,8 @@ def generate_ontology():
         ontology = generator.generate(
             document_texts=document_texts,
             simulation_requirement=simulation_requirement,
-            additional_context=additional_context if additional_context else None
+            additional_context=additional_context if additional_context else None,
+            deadline=started + ontology_deadline_seconds(),
         )
         
         # 保存本体到项目
@@ -395,7 +492,18 @@ def generate_ontology():
         provider_status = getattr(error, "status_code", None)
         request_id = getattr(error, "request_id", None)
 
-        if isinstance(error, LLMResponseError):
+        error_code = quota_code(error)
+        if error_code is not None:
+            # Mirai app fork, 2026-11-24: out of quota; the caller reads error_code.
+            public_error = "Ontology generation failed: a provider is out of quota"
+            response_status = 502
+            logger.error("Ontology generation stopped: provider quota (%s)", error_code)
+        elif isinstance(error, APITimeoutError):
+            # Mirai app fork, 2026-11-29: a call hit ENGINE_LLM_TIMEOUT_SECONDS.
+            public_error = "Ontology generation timed out"
+            response_status = 502
+            logger.error("Ontology generation stopped: an LLM call timed out")
+        elif isinstance(error, LLMResponseError):
             public_error = str(error)
             response_status = 502
             logger.exception("LLM returned an unusable ontology response")
@@ -438,6 +546,8 @@ def generate_ontology():
             "success": False,
             "error": public_error,
         }
+        if error_code is not None:
+            payload["error_code"] = error_code
         if response_data is not None:
             payload["data"] = response_data
         return jsonify(payload), response_status
@@ -668,11 +778,20 @@ def _build_graph_impl():
                     message=t('progress.textChunking'),
                     progress=5
                 )
-                chunks = TextProcessor.split_text(
-                    text, 
-                    chunk_size=chunk_size, 
-                    overlap=chunk_overlap
-                )
+                # Mirai app fork, 2026-11-16: JSON-ingested projects chunk per source
+                # and keep each chunk's url and date for the Zep episode metadata.
+                sources = ProjectManager.get_sources(project_id)
+                chunk_metadata = None
+                if sources:
+                    chunks, chunk_metadata = chunk_sources(
+                        sources, chunk_size=chunk_size, overlap=chunk_overlap
+                    )
+                else:
+                    chunks = TextProcessor.split_text(
+                        text,
+                        chunk_size=chunk_size,
+                        overlap=chunk_overlap
+                    )
                 builder.validate_batch_chunks(chunks, batch_size=350)
                 total_chunks = len(chunks)
                 
@@ -742,6 +861,7 @@ def _build_graph_impl():
                     submission = builder.add_text_batches(
                         graph_id,
                         chunks,
+                        chunk_metadata=chunk_metadata,
                         batch_size=350,
                         progress_callback=add_progress_callback,
                         batch_created_callback=remember_batch,
@@ -762,7 +882,27 @@ def _build_graph_impl():
                         progress=progress
                     )
                 
-                builder._wait_for_batch(submission, wait_progress_callback)
+                episode_uuids = builder._wait_for_batch(submission, wait_progress_callback) or []
+                # Mirai app fork: remember which source each episode came from, so the
+                # graph snapshot can give every relationship its sources by id.
+                order_ok = getattr(builder, "last_batch_order_verified", False)
+                if (
+                    chunk_metadata
+                    and order_ok
+                    and len(episode_uuids) == len(chunk_metadata)
+                    and (not submission.episode_uuids or submission.episode_uuids == episode_uuids)
+                ):
+                    ProjectManager.save_episode_sources(project_id, {
+                        uuid: int(meta["source_number"])
+                        for uuid, meta in zip(episode_uuids, chunk_metadata)
+                        if meta.get("source_number") is not None
+                    })
+                elif chunk_metadata:
+                    build_logger.warning(
+                        f"[{task_id}] episodes ({len(episode_uuids)}, order verified: {order_ok}) "
+                        f"do not pair with {len(chunk_metadata)} chunks; the graph snapshot "
+                        f"will have no source links"
+                    )
                 
                 # 获取图谱数据
                 task_manager.update_task(
@@ -812,11 +952,15 @@ def _build_graph_impl():
                         task_id,
                         status=TaskStatus.FAILED,
                         message=t('progress.buildFailed', error=str(e)),
-                        error=traceback.format_exc()
+                        # Mirai app fork, 2026-11-16: the task keeps the message only; the traceback stays
+                        # in the server log (build_logger.debug above).
+                        error=str(e),
+                        # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA, else unset.
+                        error_code=quota_code(e),
                     )
         
         # 启动后台线程
-        thread = threading.Thread(target=build_task, daemon=True)
+        thread = threading.Thread(target=bind_context(build_task), daemon=True)  # Mirai app fork, 2026-11-19: keeps the usage scope
         thread.start()
         
         return jsonify({
@@ -835,6 +979,7 @@ def _build_graph_impl():
         return jsonify({
             "success": False,
             "error": str(e),
+            **error_code_fields(e),  # Mirai app fork, 2026-11-24
             "traceback": traceback.format_exc()
         }), 500
 
@@ -875,6 +1020,44 @@ def list_tasks():
 
 
 # ============== 图谱数据接口 ==============
+
+@graph_bp.route('/snapshot/<project_id>', methods=['GET'])
+def get_graph_snapshot(project_id: str):
+    """Mirai app fork: the project's graph with provenance by id, and the agents
+    built from its entities when ?simulation_id= names a prepared simulation."""
+    project = ProjectManager.get_project(project_id)
+    if not project or not project.graph_id:
+        return jsonify({"success": False, "error": "Graph not found"}), 404
+    simulation_id = request.args.get("simulation_id")
+    agent_configs = []
+    if simulation_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", simulation_id):
+            return jsonify({"success": False, "error": "Invalid simulation_id"}), 400
+        config = SimulationManager().get_simulation_config(simulation_id) or {}
+        if config.get("project_id") not in (None, project_id):
+            return jsonify({"success": False, "error": "Simulation not in this project"}), 404
+        agent_configs = config.get("agent_configs") or []
+    try:
+        max_nodes = max(1, min(int(request.args.get("max_nodes", 600)), 2000))
+        max_edges = max(1, min(int(request.args.get("max_edges", 2500)), 10000))
+    except ValueError:
+        return jsonify({"success": False, "error": "Invalid limits"}), 400
+    try:
+        # Read more nodes than are returned, so the cap can keep agent entities first.
+        graph_data = GraphBuilderService(api_key=Config.ZEP_API_KEY).get_graph_data(
+            project.graph_id, max_nodes=2000, max_edges=max_edges
+        )
+    except NotFoundError:
+        return jsonify({"success": False, "error": "Graph not found"}), 404
+    snapshot = build_snapshot(
+        graph_data,
+        ProjectManager.get_episode_sources(project_id),
+        agent_configs,
+        max_nodes=max_nodes,
+        edges_truncated=len(graph_data.get("edges", [])) >= max_edges,
+    )
+    return jsonify({"success": True, "data": snapshot})
+
 
 @graph_bp.route('/data/<graph_id>', methods=['GET'])
 def get_graph_data(graph_id: str):

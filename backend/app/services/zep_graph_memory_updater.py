@@ -12,6 +12,7 @@ from queue import Queue, Empty
 
 from ..config import Config
 from ..utils.logger import get_logger
+from ..utils.usage import bind_context  # Mirai app fork, 2026-11-19
 from ..utils.locale import get_locale, set_locale
 from ..utils.zep import (
     ZEP_INGESTION_WAIT_TIMEOUT_SECONDS,
@@ -302,12 +303,15 @@ class ZepGraphMemoryUpdater:
 
         self._running = True
         self._worker_thread = threading.Thread(
-            target=self._worker_loop,
+            target=bind_context(self._worker_loop),  # Mirai app fork, 2026-11-19: keeps the usage scope
             args=(current_locale,),
             daemon=True,
             name=f"ZepMemoryUpdater-{self.graph_id[:8]}"
         )
         self._worker_thread.start()
+        # Mirai app fork, 2026-11-27: stop() flushes the tail in the starting run's usage
+        # scope, so those graph writes are recorded for that run whoever calls stop().
+        self._flush_in_start_scope = bind_context(self._flush_remaining)
         logger.info(f"ZepGraphMemoryUpdater 已启动: graph_id={self.graph_id}")
     
     def stop(self):
@@ -330,7 +334,8 @@ class ZepGraphMemoryUpdater:
         # The worker has drained the queue. Only now is it safe to flush
         # buffers; doing this before join loses an item already dequeued by the
         # worker but not yet buffered.
-        self._flush_remaining(deadline=deadline)
+        flush = getattr(self, "_flush_in_start_scope", None) or self._flush_remaining  # Mirai app fork, 2026-11-27
+        flush(deadline=deadline)
 
         if self._failed_batches:
             raise RuntimeError(
@@ -453,7 +458,7 @@ class ZepGraphMemoryUpdater:
         for activity in activities:
             text = activity.to_episode_text()
             if len(text) > self.MAX_EPISODE_CHARS:
-                marker = "... [truncated by MiroFish]"
+                marker = "... [truncated]"  # Mirai app fork, 2026-12-06: no product name in text the LLM can read back
                 text = text[: self.MAX_EPISODE_CHARS - len(marker)] + marker
             projected_length = current_length + (1 if current_lines else 0) + len(text)
             if current_lines and projected_length > self.MAX_EPISODE_CHARS:

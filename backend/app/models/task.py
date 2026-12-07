@@ -5,6 +5,7 @@
 
 import uuid
 import threading
+import time
 from datetime import datetime
 from enum import Enum
 from typing import Dict, Any, Optional
@@ -33,8 +34,14 @@ class Task:
     message: str = ""              # 状态消息
     result: Optional[Dict] = None  # 任务结果
     error: Optional[str] = None    # 错误信息
+    # Mirai app fork, 2026-11-24: a machine code next to the error text, set when the
+    # task failed because a provider is out of quota ("LLM_QUOTA" / "GRAPH_QUOTA").
+    error_code: Optional[str] = None
     metadata: Dict = field(default_factory=dict)  # 额外元数据
     progress_detail: Dict = field(default_factory=dict)  # 详细进度信息
+    # Mirai app fork, 2026-11-24: time.monotonic() of the last update, for age checks
+    # that a wall-clock change must not affect.
+    updated_monotonic: float = field(default_factory=time.monotonic)
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -49,6 +56,7 @@ class Task:
             "progress_detail": self.progress_detail,
             "result": self.result,
             "error": self.error,
+            "error_code": self.error_code,
             "metadata": self.metadata,
         }
 
@@ -97,7 +105,10 @@ class TaskManager:
         
         with self._task_lock:
             self._tasks[task_id] = task
-        
+
+        # Mirai app fork, 2026-11-20 (privacy): progress messages and results name
+        # entities; finished tasks are dropped a day after they finish.
+        self.cleanup_old_tasks()
         return task_id
     
     def get_task(self, task_id: str) -> Optional[Task]:
@@ -113,7 +124,8 @@ class TaskManager:
         message: Optional[str] = None,
         result: Optional[Dict] = None,
         error: Optional[str] = None,
-        progress_detail: Optional[Dict] = None
+        progress_detail: Optional[Dict] = None,
+        error_code: Optional[str] = None,
     ):
         """
         更新任务状态
@@ -131,6 +143,7 @@ class TaskManager:
             task = self._tasks.get(task_id)
             if task:
                 task.updated_at = datetime.now()
+                task.updated_monotonic = time.monotonic()
                 if status is not None:
                     task.status = status
                 if progress is not None:
@@ -141,6 +154,8 @@ class TaskManager:
                     task.result = result
                 if error is not None:
                     task.error = error
+                if error_code is not None:
+                    task.error_code = error_code
                 if progress_detail is not None:
                     task.progress_detail = progress_detail
     
@@ -154,13 +169,14 @@ class TaskManager:
             result=result
         )
     
-    def fail_task(self, task_id: str, error: str):
-        """标记任务失败"""
+    def fail_task(self, task_id: str, error: str, error_code: Optional[str] = None):
+        """标记任务失败（Mirai app fork, 2026-11-24: error_code, see Task）"""
         self.update_task(
             task_id,
             status=TaskStatus.FAILED,
             message=t('progress.taskFailed'),
-            error=error
+            error=error,
+            error_code=error_code,
         )
     
     def list_tasks(self, task_type: Optional[str] = None) -> list:
@@ -177,9 +193,10 @@ class TaskManager:
         cutoff = datetime.now() - timedelta(hours=max_age_hours)
         
         with self._task_lock:
+            # Mirai app fork, 2026-11-20: by finish time (updated_at), not start time.
             old_ids = [
                 tid for tid, task in self._tasks.items()
-                if task.created_at < cutoff and task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]
+                if task.updated_at < cutoff and task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]
             ]
             for tid in old_ids:
                 del self._tasks[tid]

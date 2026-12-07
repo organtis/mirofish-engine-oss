@@ -4,12 +4,15 @@ Step2: Zep实体读取与过滤、OASIS模拟准备与运行（全程自动化�
 """
 
 import os
+import re
+import threading
 import traceback
 from contextlib import nullcontext
 from flask import request, jsonify, send_file
 
 from . import simulation_bp
 from ..config import Config
+from ..utils.safe_paths import is_safe_id, require_safe_id
 from ..services.zep_entity_reader import ZepEntityReader
 from ..services.oasis_profile_generator import OasisProfileGenerator
 from ..services.simulation_manager import SimulationManager, SimulationStatus
@@ -20,11 +23,130 @@ from ..services.simulation_runner import (
 )
 from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..utils.logger import get_logger
+from ..utils.provider_quota import error_code_fields, failure_code  # Mirai app fork, 2026-11-24 (failure_code: 2026-11-27)
 from ..utils.locale import t, get_locale, set_locale
 from ..utils.zep_lifecycle import get_graph_readers, graph_lifecycle_lock
 from ..models.project import ProjectManager
+from ..services.agent_snapshot import build_agent_snapshot
+from ..services.agent_identity import with_identity_fields  # Mirai app fork, 2026-11-27
+from ..services.simulation_activity import posts_from_actions
+from ..utils.usage import bind_context  # Mirai app fork, 2026-11-19
 
 logger = get_logger('mirofish.api.simulation')
+
+
+# Mirai app fork, 2026-11-24: one start per simulation at a time. /start checks the
+# run state, may stop the old run and clear its logs, and then claims the new run; a
+# second /start in between could clear the first one's claim and launch a second runner.
+# The engine runs in one process (gunicorn.conf.py: one worker, several threads), and the
+# runner's own state and locks are in-process too, so a per-simulation thread lock is
+# enough. A request that finds the lock taken gets 409 instead of waiting.
+_start_locks: dict[str, threading.Lock] = {}
+_start_locks_guard = threading.Lock()
+
+
+def _simulation_start_lock(simulation_id: str) -> threading.Lock:
+    with _start_locks_guard:
+        return _start_locks.setdefault(simulation_id, threading.Lock())
+
+
+# Mirai app fork, 2026-11-24: one preparation per simulation at a time. /prepare checks
+# whether the simulation is prepared and then starts a background task; two requests in
+# between would both start one. The check and the task's registration run under this
+# per-simulation lock (in-process, see above), and a request that finds a preparation
+# still running gets that task's id back. A task that has not progressed for
+# ENGINE_PREPARE_ABANDON_MINUTES, or a request with force_regenerate, is replaced
+# instead: the registry then names the new task, and the old thread, which checks it
+# before every write, stops writing.
+_prepare_locks: dict[str, threading.Lock] = {}
+_prepare_locks_guard = threading.Lock()
+_active_prepare_tasks: dict[str, str] = {}
+_active_prepare_params: dict[str, tuple] = {}
+
+PREPARE_ABANDON_ENV = 'ENGINE_PREPARE_ABANDON_MINUTES'
+# Shorter than the window after which the calling service restarts a preparation whose
+# progress stopped, so its restart replaces the stuck task instead of joining it.
+DEFAULT_PREPARE_ABANDON_MINUTES = 10
+
+
+def _prepare_abandon_minutes() -> int:
+    """ENGINE_PREPARE_ABANDON_MINUTES when a positive integer, else the default."""
+    try:
+        minutes = int(os.environ.get(PREPARE_ABANDON_ENV, ''))
+    except ValueError:
+        return DEFAULT_PREPARE_ABANDON_MINUTES
+    return minutes if minutes > 0 else DEFAULT_PREPARE_ABANDON_MINUTES
+
+
+def _simulation_prepare_lock(simulation_id: str) -> threading.Lock:
+    with _prepare_locks_guard:
+        return _prepare_locks.setdefault(simulation_id, threading.Lock())
+
+
+# Mirai app fork, 2026-11-24: the write lock pairs a preparation thread's
+# "still current?" check with its write (preparation_guard.py) against the registry swap.
+# Lock order: prepare lock, then start lock (never waited for), then write lock. The write
+# lock is held only around one swap or one write and never while taking another of these
+# locks, and preparation threads take no other of them, so there is no cycle.
+_prepare_write_locks: dict[str, threading.Lock] = {}
+
+
+def _prepare_write_lock(simulation_id: str) -> threading.Lock:
+    with _prepare_locks_guard:
+        return _prepare_write_locks.setdefault(simulation_id, threading.Lock())
+
+
+def _replace_prepare_task(simulation_id: str, task_id: str, params: tuple) -> None:
+    """Make task_id the simulation's current preparation. A previous task still pending
+    or running is marked failed with replaced_by, so a caller polling it can follow."""
+    from ..models.task import TaskManager, TaskStatus
+
+    task_manager = TaskManager()
+    with _prepare_write_lock(simulation_id):
+        previous_task_id = _active_prepare_tasks.get(simulation_id)
+        _active_prepare_tasks[simulation_id] = task_id
+        _active_prepare_params[simulation_id] = params
+        if not previous_task_id or previous_task_id == task_id:
+            return
+        previous_task = task_manager.get_task(previous_task_id)
+        if previous_task is not None and previous_task.status in {
+            TaskStatus.PENDING,
+            TaskStatus.PROCESSING,
+        }:
+            task_manager.update_task(
+                previous_task_id,
+                status=TaskStatus.FAILED,
+                message=t('progress.taskFailed'),
+                error="replaced by a newer preparation",
+                result={"replaced_by": task_id},
+            )
+
+
+def _prepare_params(data: dict) -> tuple:
+    """The request fields that shape a preparation, to notice a joining request that
+    asked for something else."""
+    return tuple(
+        repr(data.get(key))
+        for key in (
+            'simulated_hours', 'minutes_per_round', 'max_agents', 'entity_types',
+            'use_llm_for_profiles', 'parallel_profile_count',
+        )
+    )
+
+
+def _max_agents_error(max_agents):
+    if max_agents is not None and (
+        not isinstance(max_agents, int) or isinstance(max_agents, bool) or not 1 <= max_agents <= 500
+    ):
+        return "max_agents must be an integer from 1 to 500"
+    return None
+
+
+def _start_in_progress_response():
+    return jsonify({
+        "success": False,
+        "error": "a start or preparation of this simulation is already in progress",
+    }), 409
 
 
 def _get_default_platform(simulation_id: str) -> str:
@@ -286,7 +408,7 @@ def _check_simulation_prepared(simulation_id: str) -> tuple:
     import os
     from ..config import Config
     
-    simulation_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, simulation_id)
+    simulation_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, require_safe_id(simulation_id, 'simulation_id'))
     
     # 检查目录是否存在
     if not os.path.exists(simulation_dir):
@@ -342,7 +464,6 @@ def _check_simulation_prepared(simulation_id: str) -> tuple:
         if status in prepared_statuses and config_generated:
             # 获取文件统计信息
             profiles_file = os.path.join(simulation_dir, "reddit_profiles.json")
-            config_file = os.path.join(simulation_dir, "simulation_config.json")
             
             profiles_count = 0
             if os.path.exists(profiles_file):
@@ -386,8 +507,99 @@ def _check_simulation_prepared(simulation_id: str) -> tuple:
         return False, {"reason": f"读取状态文件失败: {str(e)}"}
 
 
+# Mirai app fork, 2026-11-16: limits for caller-fixed simulated time (see MODIFICATIONS.md).
+MAX_FIXED_SIMULATED_HOURS = 2000
+MIN_MINUTES_PER_ROUND = 10
+MAX_MINUTES_PER_ROUND = 1440
+# Callers fix the round count per mode; this is a safety cap, and more is a caller bug.
+MAX_FIXED_ROUNDS = 120
+
+
+def _parse_fixed_time(data):
+    """(hours, minutes_per_round) from the request, or None; second value is an error."""
+    hours = data.get('simulated_hours')
+    minutes = data.get('minutes_per_round')
+    if hours is None and minutes is None:
+        return None, None
+
+    def is_int(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    if not (is_int(hours) and is_int(minutes)):
+        return None, "simulated_hours and minutes_per_round must both be integers"
+    if not 1 <= hours <= MAX_FIXED_SIMULATED_HOURS:
+        return None, f"simulated_hours must be 1 to {MAX_FIXED_SIMULATED_HOURS}"
+    if not MIN_MINUTES_PER_ROUND <= minutes <= MAX_MINUTES_PER_ROUND:
+        return None, (
+            f"minutes_per_round must be {MIN_MINUTES_PER_ROUND} to {MAX_MINUTES_PER_ROUND}"
+        )
+    rounds = hours * 60 // minutes
+    if not 1 <= rounds <= MAX_FIXED_ROUNDS:
+        return None, f"the run must have 1 to {MAX_FIXED_ROUNDS} rounds"
+    return (hours, minutes), None
+
+
 @simulation_bp.route('/prepare', methods=['POST'])
 def prepare_simulation():
+    """Run _prepare_simulation under the simulation's prepare lock (Mirai app fork,
+    2026-11-24). While a preparation task of this simulation is still pending or running,
+    return that task in the usual "preparing" shape instead of starting another, unless
+    the request sets force_regenerate or the task has not progressed for
+    ENGINE_PREPARE_ABANDON_MINUTES: then a new preparation replaces it. Ids that are
+    missing or unsafe go straight through: it rejects them."""
+    import time
+
+    from ..models.task import TaskManager, TaskStatus
+
+    data = request.get_json(silent=True) or {}
+    simulation_id = data.get('simulation_id') if isinstance(data, dict) else None
+    if not is_safe_id(simulation_id):
+        return _prepare_simulation()
+    # Invalid input is a 400 even while a preparation runs.
+    _, fixed_time_error = _parse_fixed_time(data)
+    error = fixed_time_error or _max_agents_error(data.get('max_agents'))
+    if error:
+        return jsonify({"success": False, "error": error}), 400
+    with _simulation_prepare_lock(simulation_id):
+        task_id = _active_prepare_tasks.get(simulation_id)
+        task = TaskManager().get_task(task_id) if task_id else None
+        running = task is not None and task.status in {TaskStatus.PENDING, TaskStatus.PROCESSING}
+        # Monotonic, so a wall-clock change cannot make a task look abandoned.
+        abandoned = running and (
+            time.monotonic() - task.updated_monotonic > 60 * _prepare_abandon_minutes()
+        )
+        if running and not abandoned and not data.get('force_regenerate', False):
+            if _active_prepare_params.get(simulation_id) != _prepare_params(data):
+                logger.info(
+                    "prepare request for %s joined task %s, which was started with "
+                    "different parameters",
+                    simulation_id,
+                    task_id,
+                )
+            state = SimulationManager().get_simulation(simulation_id)
+            return jsonify({
+                "success": True,
+                "data": {
+                    "simulation_id": simulation_id,
+                    "task_id": task_id,
+                    "status": "preparing",
+                    "message": t('api.prepareStarted'),
+                    "already_prepared": False,
+                    "expected_entities_count": getattr(state, 'entities_count', None),
+                    "entity_types": getattr(state, 'entity_types', None),
+                }
+            })
+        if running:
+            logger.info(
+                "replacing preparation task %s of %s (%s)",
+                task_id,
+                simulation_id,
+                "abandoned" if abandoned else "force_regenerate",
+            )
+        return _prepare_simulation()
+
+
+def _prepare_simulation():
     """
     准备模拟环境（异步任务，LLM智能生成所有参数）
     
@@ -428,10 +640,12 @@ def prepare_simulation():
         }
     """
     import threading
-    import os
     from ..models.task import TaskManager, TaskStatus
-    from ..config import Config
-    
+    from ..services.preparation_guard import PreparationGuard, PreparationSuperseded
+
+    # Mirai app fork, 2026-11-24: released in the finally below.
+    held_start_lock = None
+    unstarted_task_id = None
     try:
         data = request.get_json() or {}
         
@@ -451,6 +665,13 @@ def prepare_simulation():
                 "error": t('api.simulationNotFound', id=simulation_id)
             }), 404
         
+        # Mirai app fork, 2026-11-16: simulated hours and minutes per round come from the
+        # caller's mode (both or neither). They override the LLM's time proposal, so the
+        # number of rounds, and with it the run's length, is fixed by the mode.
+        fixed_time, fixed_time_error = _parse_fixed_time(data)
+        if fixed_time_error:
+            return jsonify({"success": False, "error": fixed_time_error}), 400
+
         # 检查是否强制重新生成
         force_regenerate = data.get('force_regenerate', False)
         logger.info(f"开始处理 /prepare 请求: simulation_id={simulation_id}, force_regenerate={force_regenerate}")
@@ -461,6 +682,29 @@ def prepare_simulation():
             is_prepared, prepare_info = _check_simulation_prepared(simulation_id)
             logger.debug(f"检查结果: is_prepared={is_prepared}, prepare_info={prepare_info}")
             if is_prepared:
+                if fixed_time is not None:
+                    # Never rewrite the config under a run that is starting or running:
+                    # it would no longer match what actually runs. The start lock keeps
+                    # a /start from reading the config between this check and the write
+                    # (Mirai app fork, 2026-11-24).
+                    start_lock = _simulation_start_lock(simulation_id)
+                    if not start_lock.acquire(blocking=False):
+                        return _start_in_progress_response()
+                    try:
+                        run_state = SimulationRunner.get_run_state(simulation_id)
+                        if run_state is not None and run_state.runner_status in {
+                            RunnerStatus.STARTING,
+                            RunnerStatus.RUNNING,
+                            RunnerStatus.PAUSED,
+                            RunnerStatus.STOPPING,
+                        }:
+                            return jsonify({
+                                "success": False,
+                                "error": "the simulation is running; its time settings cannot change",
+                            }), 409
+                        manager.apply_fixed_time(simulation_id, fixed_time)
+                    finally:
+                        start_lock.release()
                 logger.info(f"模拟 {simulation_id} 已准备完成，跳过重复生成")
                 return jsonify({
                     "success": True,
@@ -474,7 +718,26 @@ def prepare_simulation():
                 })
             else:
                 logger.info(f"模拟 {simulation_id} 未准备完成，将启动准备任务")
-        
+
+        # Mirai app fork, 2026-11-24: a new preparation rewrites profiles and config, so
+        # never under an active run; and a /start must not slip in before this request
+        # has marked the simulation as preparing. The start lock is held until then.
+        start_lock = _simulation_start_lock(simulation_id)
+        if not start_lock.acquire(blocking=False):
+            return _start_in_progress_response()
+        held_start_lock = start_lock
+        run_state = SimulationRunner.get_run_state(simulation_id)
+        if run_state is not None and run_state.runner_status in {
+            RunnerStatus.STARTING,
+            RunnerStatus.RUNNING,
+            RunnerStatus.PAUSED,
+            RunnerStatus.STOPPING,
+        }:
+            return jsonify({
+                "success": False,
+                "error": "the simulation is running; it cannot be prepared again",
+            }), 409
+
         # 从项目获取必要信息
         project = ProjectManager.get_project(state.project_id)
         if not project:
@@ -497,6 +760,11 @@ def prepare_simulation():
         entity_types_list = data.get('entity_types')
         use_llm_for_profiles = data.get('use_llm_for_profiles', True)
         parallel_profile_count = data.get('parallel_profile_count', 5)
+        # Mirai app fork, 2026-11-16: optional cap on agents (entity_cap.py), 1-500.
+        max_agents = data.get('max_agents')
+        max_agents_error = _max_agents_error(max_agents)
+        if max_agents_error:
+            return jsonify({"success": False, "error": max_agents_error}), 400
         
         # ========== 同步获取实体数量（在后台任务启动前） ==========
         # 这样前端在调用prepare后立即就能获取到预期Agent总数
@@ -510,7 +778,9 @@ def prepare_simulation():
                 enrich_with_edges=False  # 不获取边信息，加快速度
             )
             # 保存实体数量到状态（供前端立即获取）
-            state.entities_count = filtered_preview.filtered_count
+            state.entities_count = (
+                min(filtered_preview.filtered_count, max_agents) if max_agents else filtered_preview.filtered_count
+            )
             state.entity_types = list(filtered_preview.entity_types)
             logger.info(f"预期实体数量: {filtered_preview.filtered_count}, 类型: {filtered_preview.entity_types}")
         except Exception as e:
@@ -526,11 +796,26 @@ def prepare_simulation():
                 "project_id": state.project_id
             }
         )
-        
+
+        # Mirai app fork, 2026-11-24: register the task under the prepare lock held by
+        # prepare_simulation, before anything is written, so a concurrent request finds
+        # it and a replaced preparation's thread stops writing from here on.
+        _replace_prepare_task(simulation_id, task_id, _prepare_params(data))
+        unstarted_task_id = task_id
+        guard = PreparationGuard(
+            lambda: _active_prepare_tasks.get(simulation_id) == task_id,
+            _prepare_write_lock(simulation_id),
+        )
+
         # 更新模拟状态（包含预先获取的实体数量）
         state.status = SimulationStatus.PREPARING
+        # Mirai app fork, 2026-11-16: a regeneration must not look "prepared" (old
+        # config) to a concurrent /prepare or /start before the worker clears this.
+        state.config_generated = False
         manager._save_simulation_state(state)
-        
+        held_start_lock.release()
+        held_start_lock = None
+
         # Capture locale before spawning background thread
         current_locale = get_locale()
 
@@ -538,18 +823,22 @@ def prepare_simulation():
         def run_prepare():
             set_locale(current_locale)
             try:
-                task_manager.update_task(
-                    task_id,
-                    status=TaskStatus.PROCESSING,
-                    progress=0,
-                    message=t('progress.startPreparingEnv')
-                )
+                with guard.write():
+                    task_manager.update_task(
+                        task_id,
+                        status=TaskStatus.PROCESSING,
+                        progress=0,
+                        message=t('progress.startPreparingEnv')
+                    )
                 
                 # 准备模拟（带进度回调）
                 # 存储阶段进度详情
                 stage_details = {}
                 
                 def progress_callback(stage, progress, message, **kwargs):
+                    # Mirai app fork, 2026-11-24: a replaced preparation stops here.
+                    if not guard.is_current():
+                        raise PreparationSuperseded(simulation_id)
                     # 计算总进度
                     stage_weights = {
                         "reading": (0, 20),           # 0-20%
@@ -603,6 +892,8 @@ def prepare_simulation():
                     else:
                         detailed_message = f"[{stage_index}/{total_stages}] {stage_names.get(stage, stage)}: {message}"
                     
+                    # Not under guard.write(): a replaced task can at most get one more
+                    # progress, message and progress_detail update; its status stays.
                     task_manager.update_task(
                         task_id,
                         progress=current_progress,
@@ -617,34 +908,50 @@ def prepare_simulation():
                     defined_entity_types=entity_types_list,
                     use_llm_for_profiles=use_llm_for_profiles,
                     progress_callback=progress_callback,
-                    parallel_profile_count=parallel_profile_count
+                    parallel_profile_count=parallel_profile_count,
+                    fixed_time=fixed_time,
+                    max_agents=max_agents,
+                    guard=guard,
                 )
 
-                if result_state.status == SimulationStatus.FAILED:
-                    task_manager.fail_task(
-                        task_id,
-                        result_state.error or "模拟准备失败"
-                    )
-                else:
-                    task_manager.complete_task(
-                        task_id,
-                        result=result_state.to_simple_dict()
-                    )
+                with guard.write():
+                    if result_state.status == SimulationStatus.FAILED:
+                        task_manager.fail_task(
+                            task_id,
+                            result_state.error or "模拟准备失败",
+                            error_code=result_state.error_code,  # Mirai app fork, 2026-11-24
+                        )
+                    else:
+                        task_manager.complete_task(
+                            task_id,
+                            result=result_state.to_simple_dict()
+                        )
                 
+            except PreparationSuperseded:
+                return
             except Exception as e:
                 logger.error(f"准备模拟失败: {str(e)}")
-                task_manager.fail_task(task_id, str(e))
-                
-                # 更新模拟状态为失败
-                state = manager.get_simulation(simulation_id)
-                if state:
-                    state.status = SimulationStatus.FAILED
-                    state.error = str(e)
-                    manager._save_simulation_state(state)
+                # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA on the task and
+                # on the simulation, so a caller polling either sees why. 2026-11-27: also
+                # an error's own `error_code` (failure_code).
+                error_code = failure_code(e)
+                try:
+                    with guard.write():
+                        task_manager.fail_task(task_id, str(e), error_code=error_code)
+                        # 更新模拟状态为失败
+                        state = manager.get_simulation(simulation_id)
+                        if state:
+                            state.status = SimulationStatus.FAILED
+                            state.error = str(e)
+                            state.error_code = error_code
+                            manager._save_simulation_state(state)
+                except PreparationSuperseded:
+                    return
         
         # 启动后台线程
-        thread = threading.Thread(target=run_prepare, daemon=True)
+        thread = threading.Thread(target=bind_context(run_prepare), daemon=True)  # Mirai app fork, 2026-11-19: keeps the usage scope
         thread.start()
+        unstarted_task_id = None
         
         return jsonify({
             "success": True,
@@ -670,8 +977,17 @@ def prepare_simulation():
         return jsonify({
             "success": False,
             "error": str(e),
+            **error_code_fields(e),  # Mirai app fork, 2026-11-24
             "traceback": traceback.format_exc()
         }), 500
+
+    finally:
+        # Mirai app fork, 2026-11-24: never leave the start lock held, nor a registered
+        # task that will not run (it would hold off new preparations).
+        if held_start_lock is not None:
+            held_start_lock.release()
+        if unstarted_task_id is not None:
+            TaskManager().fail_task(unstarted_task_id, "the preparation did not start")
 
 
 @simulation_bp.route('/prepare/status', methods=['POST'])
@@ -863,7 +1179,6 @@ def _get_report_id_for_simulation(simulation_id: str) -> str:
         report_id 或 None
     """
     import json
-    from datetime import datetime
     
     # reports 目录路径：backend/uploads/reports
     # __file__ 是 app/api/simulation.py，需要向上两级到 backend/
@@ -1022,6 +1337,36 @@ def get_simulation_history():
         }), 500
 
 
+@simulation_bp.route('/<simulation_id>/agents/snapshot', methods=['GET'])
+def get_agent_snapshot(simulation_id: str):
+    """Mirai app fork: every agent's identity (handle, description, the entity it is
+    modelled on; 2026-11-27), persona and own posts, for answering questions about agents
+    after the run's engine data is deleted."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", simulation_id):
+        return jsonify({"success": False, "error": "Invalid simulation_id"}), 400
+    manager = SimulationManager()
+    # Only a missing simulation is a 404: a file that cannot be read is a 500, so the
+    # caller retries instead of storing no agents.
+    try:
+        config = manager.get_simulation_config(simulation_id)
+        if not config or not manager._load_simulation_state(simulation_id):
+            return jsonify({"success": False, "error": "Simulation not found"}), 404
+        profiles = []
+        for platform in ("reddit", "twitter"):
+            profiles = manager.get_profiles(simulation_id, platform=platform)
+            if profiles:
+                break
+        # The log is newest first: reversed, posts within a round stay in order.
+        actions = list(reversed(SimulationRunner.get_all_actions(simulation_id)))
+        agents = build_agent_snapshot(
+            config.get("agent_configs") or [], profiles, posts_from_actions(actions)
+        )
+    except Exception:
+        logger.exception("agent snapshot failed")
+        return jsonify({"success": False, "error": "Agent snapshot failed"}), 500
+    return jsonify({"success": True, "data": {"agents": agents}})
+
+
 @simulation_bp.route('/<simulation_id>/profiles', methods=['GET'])
 def get_simulation_profiles(simulation_id: str):
     """
@@ -1035,6 +1380,9 @@ def get_simulation_profiles(simulation_id: str):
 
         manager = SimulationManager()
         profiles = manager.get_profiles(simulation_id, platform=platform)
+        # Mirai app fork, 2026-11-27: each row also has the agent's handle and tagline.
+        config = manager.get_simulation_config(simulation_id) or {}
+        profiles = with_identity_fields(profiles, config.get("agent_configs") or [])
         
         return jsonify({
             "success": True,
@@ -1096,7 +1444,7 @@ def get_simulation_profiles_realtime(simulation_id: str):
         platform = request.args.get('platform') or _get_default_platform(simulation_id)
 
         # 获取模拟目录
-        sim_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, simulation_id)
+        sim_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, require_safe_id(simulation_id, 'simulation_id'))
         
         if not os.path.exists(sim_dir):
             return jsonify({
@@ -1131,12 +1479,25 @@ def get_simulation_profiles_realtime(simulation_id: str):
             except (json.JSONDecodeError, Exception) as e:
                 logger.warning(f"读取 profiles 文件失败（可能正在写入中）: {e}")
                 profiles = []
+
+        # Mirai app fork, 2026-11-27: `name` is the real entity's name (kept for OASIS);
+        # each row gets the agent's `handle` and `tagline`, which callers show instead.
+        agent_configs = []
+        config_file = os.path.join(sim_dir, "simulation_config.json")
+        if profiles and os.path.exists(config_file):
+            try:
+                with open(config_file, 'r', encoding='utf-8') as f:
+                    agent_configs = json.load(f).get("agent_configs") or []
+            except Exception:
+                agent_configs = []
+        profiles = with_identity_fields(profiles, agent_configs)
         
         # 检查是否正在生成（通过 state.json 判断）
         is_generating = False
         total_expected = None
         status = None
         error = None
+        error_code = None  # Mirai app fork, 2026-11-27
         
         state_file = os.path.join(sim_dir, "state.json")
         if os.path.exists(state_file):
@@ -1147,6 +1508,7 @@ def get_simulation_profiles_realtime(simulation_id: str):
                     is_generating = status == "preparing"
                     total_expected = state_data.get("entities_count")
                     error = state_data.get("error")
+                    error_code = state_data.get("error_code")
             except Exception:
                 pass
         
@@ -1160,6 +1522,7 @@ def get_simulation_profiles_realtime(simulation_id: str):
                 "is_generating": is_generating,
                 "status": status,
                 "error": error,
+                "error_code": error_code,
                 "file_exists": file_exists,
                 "file_modified_at": file_modified_at,
                 "profiles": profiles
@@ -1204,7 +1567,7 @@ def get_simulation_config_realtime(simulation_id: str):
     
     try:
         # 获取模拟目录
-        sim_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, simulation_id)
+        sim_dir = os.path.join(Config.OASIS_SIMULATION_DATA_DIR, require_safe_id(simulation_id, 'simulation_id'))
         
         if not os.path.exists(sim_dir):
             return jsonify({
@@ -1500,6 +1863,22 @@ def generate_profiles():
 
 @simulation_bp.route('/start', methods=['POST'])
 def start_simulation():
+    """Run _start_simulation under the simulation's start lock (Mirai app fork,
+    2026-11-24). Ids that are missing or unsafe go straight through: it rejects them."""
+    data = request.get_json(silent=True) or {}
+    simulation_id = data.get('simulation_id') if isinstance(data, dict) else None
+    if not is_safe_id(simulation_id):
+        return _start_simulation()
+    start_lock = _simulation_start_lock(simulation_id)
+    if not start_lock.acquire(blocking=False):
+        return _start_in_progress_response()
+    try:
+        return _start_simulation()
+    finally:
+        start_lock.release()
+
+
+def _start_simulation():
     """
     开始运行模拟
 
@@ -2158,12 +2537,15 @@ def get_simulation_posts(simulation_id: str):
     """
     try:
         platform = request.args.get('platform') or _get_default_platform(simulation_id)
+        # Mirai app fork, 2026-11-20 (security): the platform names a database file.
+        if platform not in ('twitter', 'reddit'):
+            return jsonify({"success": False, "error": "invalid platform"}), 400
         limit = request.args.get('limit', 50, type=int)
         offset = request.args.get('offset', 0, type=int)
 
         sim_dir = os.path.join(
             os.path.dirname(__file__),
-            f'../../uploads/simulations/{simulation_id}'
+            '../../uploads/simulations', require_safe_id(simulation_id, 'simulation_id')
         )
 
         db_file = f"{platform}_simulation.db"
@@ -2235,13 +2617,16 @@ def get_simulation_comments(simulation_id: str):
     """
     try:
         platform = request.args.get('platform') or _get_default_platform(simulation_id)
+        # Mirai app fork, 2026-11-20 (security): the platform names a database file.
+        if platform not in ('twitter', 'reddit'):
+            return jsonify({"success": False, "error": "invalid platform"}), 400
         post_id = request.args.get('post_id')
         limit = request.args.get('limit', 50, type=int)
         offset = request.args.get('offset', 0, type=int)
 
         sim_dir = os.path.join(
             os.path.dirname(__file__),
-            f'../../uploads/simulations/{simulation_id}'
+            '../../uploads/simulations', require_safe_id(simulation_id, 'simulation_id')
         )
         
         db_path = os.path.join(sim_dir, f"{platform}_simulation.db")

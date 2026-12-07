@@ -18,7 +18,11 @@ class Config:
     """Flask配置类"""
     
     # Flask配置
-    SECRET_KEY = os.environ.get('SECRET_KEY', 'mirofish-secret-key')
+    # Mirai app fork, 2026-11-16: no default secret (was 'mirofish-secret-key').
+    SECRET_KEY = (os.environ.get('SECRET_KEY') or '').strip() or None
+    # Mirai app fork, 2026-11-16: shared token the calling service sends as
+    # "Authorization: Bearer <token>". Required to run the server (see validate()).
+    ENGINE_API_TOKEN = (os.environ.get('ENGINE_API_TOKEN') or '').strip() or None
     DEBUG = os.environ.get('FLASK_DEBUG', 'False').lower() == 'true'
     
     # JSON配置 - 禁用ASCII转义，让中文直接显示
@@ -28,6 +32,14 @@ class Config:
     LLM_API_KEY = os.environ.get('LLM_API_KEY')
     LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'https://api.openai.com/v1')
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
+    # Mirai app fork, 2026-11-16: agent profiles and OASIS agent turns can use a
+    # different model from the reasoning stages. Defaults to LLM_MODEL_NAME.
+    LLM_AGENT_MODEL_NAME = os.environ.get('LLM_AGENT_MODEL_NAME') or LLM_MODEL_NAME
+    # Mirai app fork, 2026-11-20: the report stage (report agent and its retrieval tools)
+    # and the prepare reasoning (ontology, simulation config) can each use their own model,
+    # so each stage can be tuned separately. Both default to LLM_MODEL_NAME.
+    LLM_REPORT_MODEL_NAME = os.environ.get('LLM_REPORT_MODEL_NAME') or LLM_MODEL_NAME
+    LLM_PREPARE_MODEL_NAME = os.environ.get('LLM_PREPARE_MODEL_NAME') or LLM_MODEL_NAME
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
@@ -64,6 +76,11 @@ class Config:
     def validate(cls) -> list[str]:
         """验证必要配置"""
         errors: list[str] = []
+        # Mirai app fork, 2026-11-16: refuse to start without a secret and an API token.
+        if not (cls.SECRET_KEY or '').strip():
+            errors.append("SECRET_KEY is not set")
+        if len((cls.ENGINE_API_TOKEN or '').strip()) < 32:
+            errors.append("ENGINE_API_TOKEN must be set (32+ characters)")
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
         if not cls.ZEP_API_KEY:

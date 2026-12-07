@@ -25,11 +25,16 @@ def set_locale(locale: str):
     _thread_local.locale = locale
 
 
+# Mirai app fork, 2026-11-16: English unless a request asks for another known locale
+# (upstream defaulted to Chinese, so runs for English-language callers came out in Chinese).
+DEFAULT_LOCALE = 'en'
+
+
 def get_locale() -> str:
     if has_request_context():
-        raw = request.headers.get('Accept-Language', 'zh')
-        return raw if raw in _translations else 'zh'
-    return getattr(_thread_local, 'locale', 'zh')
+        raw = request.headers.get('Accept-Language', DEFAULT_LOCALE)
+        return raw if raw in _translations else DEFAULT_LOCALE
+    return getattr(_thread_local, 'locale', DEFAULT_LOCALE)
 
 
 def t(key: str, **kwargs) -> str:
@@ -65,5 +70,5 @@ def t(key: str, **kwargs) -> str:
 
 def get_language_instruction() -> str:
     locale = get_locale()
-    lang_config = _languages.get(locale, _languages.get('zh', {}))
-    return lang_config.get('llmInstruction', '请使用中文回答。')
+    lang_config = _languages.get(locale, _languages.get(DEFAULT_LOCALE, {}))
+    return lang_config.get('llmInstruction', 'Please answer in English.')

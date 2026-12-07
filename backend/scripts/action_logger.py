@@ -149,9 +149,12 @@ class SimulationLogManager:
         # 文件处理器
         file_handler = logging.FileHandler(log_path, encoding='utf-8', mode='w')
         file_handler.setLevel(logging.INFO)
+        # Mirai app fork, 2026-11-27: lines show the run id the server passed in the
+        # environment (app/utils/usage.py, install_log_run_id), "-" when none.
         file_handler.setFormatter(logging.Formatter(
-            '%(asctime)s - %(levelname)s - %(message)s',
-            datefmt='%Y-%m-%d %H:%M:%S'
+            '%(asctime)s - %(levelname)s - [run=%(run_id)s] %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+            defaults={'run_id': '-'},
         ))
         self._main_logger.addHandler(file_handler)
         
@@ -159,8 +162,9 @@ class SimulationLogManager:
         console_handler = logging.StreamHandler()
         console_handler.setLevel(logging.INFO)
         console_handler.setFormatter(logging.Formatter(
-            '[%(asctime)s] %(message)s',
-            datefmt='%H:%M:%S'
+            '[%(asctime)s] [run=%(run_id)s] %(message)s',
+            datefmt='%H:%M:%S',
+            defaults={'run_id': '-'},
         ))
         self._main_logger.addHandler(console_handler)
         

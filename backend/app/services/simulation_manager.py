@@ -6,18 +6,34 @@ OASIS模拟管理器
 
 import os
 import json
-import shutil
-from typing import Dict, Any, List, Optional
+import tempfile
+import threading
+from contextlib import nullcontext
+from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
-from ..config import Config
+from .agent_identity import apply_agent_identity  # Mirai app fork, 2026-11-27
+from .entity_cap import cap_entities
+
+# Mirai app fork, 2026-11-16: serialises rewrites of one simulation's config file.
+_config_locks: Dict[str, threading.Lock] = {}
+_config_locks_guard = threading.Lock()
+
+
+def _config_lock(simulation_id: str) -> threading.Lock:
+    with _config_locks_guard:
+        return _config_locks.setdefault(simulation_id, threading.Lock())
+
 from ..utils.logger import get_logger
-from .zep_entity_reader import ZepEntityReader, FilteredEntities
-from .oasis_profile_generator import OasisProfileGenerator, OasisAgentProfile
-from .simulation_config_generator import SimulationConfigGenerator, SimulationParameters
+from .zep_entity_reader import ZepEntityReader
+from .oasis_profile_generator import OasisProfileGenerator
+from .simulation_config_generator import SimulationConfigGenerator
 from ..utils.locale import t
+from ..utils.provider_quota import failure_code  # Mirai app fork, 2026-11-24 (failure_code: 2026-11-27)
+from ..utils.safe_paths import is_safe_id, require_safe_id
+from .preparation_guard import PreparationGuard, PreparationSuperseded  # Mirai app fork, 2026-11-24
 
 logger = get_logger('mirofish.simulation')
 
@@ -76,6 +92,9 @@ class SimulationState:
     
     # 错误信息
     error: Optional[str] = None
+    # Mirai app fork, 2026-11-24: LLM_QUOTA / GRAPH_QUOTA when the preparation or run
+    # failed because a provider is out of quota, else None.
+    error_code: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """完整状态字典（内部使用）"""
@@ -98,6 +117,7 @@ class SimulationState:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "error": self.error,
+            "error_code": self.error_code,
         }
     
     def get_default_platform(self) -> str:
@@ -122,6 +142,7 @@ class SimulationState:
             "profiles_generated": self.profiles_generated,
             "config_generated": self.config_generated,
             "error": self.error,
+            "error_code": self.error_code,
         }
 
 
@@ -151,7 +172,8 @@ class SimulationManager:
     
     def _get_simulation_dir(self, simulation_id: str) -> str:
         """获取模拟数据目录"""
-        sim_dir = os.path.join(self.SIMULATION_DATA_DIR, simulation_id)
+        # Mirai app fork, 2026-11-20 (security): the id must be safe (utils/safe_paths).
+        sim_dir = os.path.join(self.SIMULATION_DATA_DIR, require_safe_id(simulation_id, 'simulation_id'))
         os.makedirs(sim_dir, exist_ok=True)
         return sim_dir
     
@@ -169,6 +191,8 @@ class SimulationManager:
     
     def _load_simulation_state(self, simulation_id: str) -> Optional[SimulationState]:
         """从文件加载模拟状态"""
+        if not is_safe_id(simulation_id):
+            return None
         if simulation_id in self._simulations:
             return self._simulations[simulation_id]
         
@@ -200,6 +224,7 @@ class SimulationManager:
             created_at=data.get("created_at", datetime.now().isoformat()),
             updated_at=data.get("updated_at", datetime.now().isoformat()),
             error=data.get("error"),
+            error_code=data.get("error_code"),
         )
         
         self._simulations[simulation_id] = state
@@ -249,7 +274,10 @@ class SimulationManager:
         defined_entity_types: Optional[List[str]] = None,
         use_llm_for_profiles: bool = True,
         progress_callback: Optional[callable] = None,
-        parallel_profile_count: int = 3
+        parallel_profile_count: int = 3,
+        fixed_time: Optional[Tuple[int, int]] = None,
+        max_agents: Optional[int] = None,
+        guard: Optional[PreparationGuard] = None,
     ) -> SimulationState:
         """
         准备模拟环境（全程自动化）
@@ -276,14 +304,24 @@ class SimulationManager:
         state = self._load_simulation_state(simulation_id)
         if not state:
             raise ValueError(f"模拟不存在: {simulation_id}")
-        
+
+        # Mirai app fork, 2026-11-24: every write here runs under guard.write(), so a
+        # preparation replaced by a newer one (preparation_guard.py) stops before its next
+        # write and cannot overwrite the newer one's state, profiles or config. One
+        # exception: the real-time profile saves inside oasis_profile_generator.py only
+        # check should_stop, without the lock; the newer preparation overwrites that file.
+        def write():
+            return guard.write() if guard is not None else nullcontext()
+
         try:
             state.status = SimulationStatus.PREPARING
             state.error = None
+            state.error_code = None
             state.profiles_generated = False
             state.config_generated = False
             state.config_reasoning = ""
-            self._save_simulation_state(state)
+            with write():
+                self._save_simulation_state(state)
             
             sim_dir = self._get_simulation_dir(simulation_id)
             
@@ -302,6 +340,13 @@ class SimulationManager:
                 enrich_with_edges=True
             )
             
+            # Mirai app fork, 2026-11-16: at most max_agents agents (entity_cap.py).
+            # 2026-12-07: no screen before the cap any more; every typed entity, a named
+            # private person included, may become an agent, as upstream.
+            filtered.entities = cap_entities(filtered.entities, max_agents, lambda e: e.get_entity_type())
+            filtered.filtered_count = len(filtered.entities)
+            filtered.entity_types = {e.get_entity_type() for e in filtered.entities if e.get_entity_type()}
+
             state.entities_count = filtered.filtered_count
             state.entity_types = list(filtered.entity_types)
             
@@ -316,8 +361,15 @@ class SimulationManager:
             if filtered.filtered_count == 0:
                 state.status = SimulationStatus.FAILED
                 state.error = "没有找到符合条件的实体，请检查图谱是否正确构建"
-                self._save_simulation_state(state)
+                with write():
+                    self._save_simulation_state(state)
                 raise ValueError(state.error)
+
+            # Mirai app fork, 2026-11-25: save the entity count now, so the realtime
+            # profiles endpoint's total_expected is known while personas are generated
+            # (the app shows "5 of 8 created"); it was saved only after the last persona.
+            with write():
+                self._save_simulation_state(state)
             
             # ========== 阶段2: 生成Agent Profile ==========
             total_entities = len(filtered.entities)
@@ -361,12 +413,14 @@ class SimulationManager:
                 graph_id=state.graph_id,  # 传入graph_id用于Zep检索
                 parallel_count=parallel_profile_count,  # 并行生成数量
                 realtime_output_path=realtime_output_path,  # 实时保存路径
-                output_platform=realtime_platform  # 输出格式
+                output_platform=realtime_platform,  # 输出格式
+                should_stop=(lambda: not guard.is_current()) if guard is not None else None,
             )
             
             state.profiles_count = len(profiles)
             state.profiles_generated = len(profiles) > 0
-            self._save_simulation_state(state)
+            with write():
+                self._save_simulation_state(state)
             
             # 保存Profile文件（注意：Twitter使用CSV格式，Reddit使用JSON格式）
             # Reddit 已经在生成过程中实时保存了，这里再保存一次确保完整性
@@ -379,19 +433,21 @@ class SimulationManager:
                 )
             
             if state.enable_reddit:
-                generator.save_profiles(
-                    profiles=profiles,
-                    file_path=os.path.join(sim_dir, "reddit_profiles.json"),
-                    platform="reddit"
-                )
+                with write():
+                    generator.save_profiles(
+                        profiles=profiles,
+                        file_path=os.path.join(sim_dir, "reddit_profiles.json"),
+                        platform="reddit"
+                    )
             
             if state.enable_twitter:
                 # Twitter使用CSV格式！这是OASIS的要求
-                generator.save_profiles(
-                    profiles=profiles,
-                    file_path=os.path.join(sim_dir, "twitter_profiles.csv"),
-                    platform="twitter"
-                )
+                with write():
+                    generator.save_profiles(
+                        profiles=profiles,
+                        file_path=os.path.join(sim_dir, "twitter_profiles.csv"),
+                        platform="twitter"
+                    )
             
             if progress_callback:
                 progress_callback(
@@ -420,6 +476,21 @@ class SimulationManager:
                     total=3
                 )
             
+            # Mirai app fork, 2026-11-24: the config takes 2 + ceil(agents / 15) LLM
+            # calls; report each step (30-70 of this stage) so the task keeps moving, and
+            # so a replaced preparation stops before its next call.
+            def config_progress(step, total, message):
+                if guard is not None and not guard.is_current():
+                    raise PreparationSuperseded(simulation_id)
+                if progress_callback:
+                    progress_callback(
+                        "generating_config",
+                        30 + 40 * step // max(total, 1),
+                        message,
+                        current=step,
+                        total=total,
+                    )
+
             sim_params = config_generator.generate_config(
                 simulation_id=simulation_id,
                 project_id=state.project_id,
@@ -428,7 +499,9 @@ class SimulationManager:
                 document_text=document_text,
                 entities=filtered.entities,
                 enable_twitter=state.enable_twitter,
-                enable_reddit=state.enable_reddit
+                enable_reddit=state.enable_reddit,
+                progress_callback=config_progress,
+                should_stop=(lambda: not guard.is_current()) if guard is not None else None,
             )
             
             if progress_callback:
@@ -439,10 +512,23 @@ class SimulationManager:
                     total=3
                 )
             
+            # Mirai app fork, 2026-11-16: the caller's mode fixes simulated time and round
+            # length; the LLM's time proposal cannot change the number of rounds.
+            if fixed_time is not None:
+                sim_params.time_config.total_simulation_hours = fixed_time[0]
+                sim_params.time_config.minutes_per_round = fixed_time[1]
+                sim_params.generation_reasoning = (
+                    f"{sim_params.generation_reasoning}\n"
+                    f"Simulated time is set by the app's mode: {fixed_time[0]} hours, "
+                    f"{fixed_time[1]} minutes per round (the time proposal above is not used)."
+                ).strip()
+
             # 保存配置文件
             config_path = os.path.join(sim_dir, "simulation_config.json")
-            with open(config_path, 'w', encoding='utf-8') as f:
-                f.write(sim_params.to_json())
+            # Mirai app fork, 2026-11-27: each agent's handle and tagline, by agent id.
+            config_dict = apply_agent_identity(json.loads(sim_params.to_json()), profiles)
+            with write(), open(config_path, 'w', encoding='utf-8') as f:
+                f.write(json.dumps(config_dict, ensure_ascii=False, indent=2))
             
             state.config_generated = True
             state.config_reasoning = sim_params.generation_reasoning
@@ -460,20 +546,29 @@ class SimulationManager:
             
             # 更新状态
             state.status = SimulationStatus.READY
-            self._save_simulation_state(state)
+            with write():
+                self._save_simulation_state(state)
             
             logger.info(f"模拟准备完成: {simulation_id}, "
                        f"entities={state.entities_count}, profiles={state.profiles_count}")
             
             return state
             
+        except PreparationSuperseded:
+            logger.info("preparation of %s was replaced by a newer one; it stops writing", simulation_id)
+            raise
         except Exception as e:
             logger.error(f"模拟准备失败: {simulation_id}, error={str(e)}")
             import traceback
             logger.error(traceback.format_exc())
             state.status = SimulationStatus.FAILED
             state.error = str(e)
-            self._save_simulation_state(state)
+            state.error_code = failure_code(e)  # Mirai app fork, 2026-11-24 (and 2026-11-27)
+            try:
+                with write():
+                    self._save_simulation_state(state)
+            except PreparationSuperseded:
+                pass
             raise
     
     def get_simulation(self, simulation_id: str) -> Optional[SimulationState]:
@@ -539,6 +634,34 @@ class SimulationManager:
         with open(config_path, 'r', encoding='utf-8') as f:
             return json.load(f)
     
+    def apply_fixed_time(self, simulation_id: str, fixed_time: Tuple[int, int]) -> None:
+        """Mirai app fork, 2026-11-16: set simulated hours and minutes per round in an
+        already-generated config, so a prepared simulation also runs at the caller's mode."""
+        sim_dir = self._get_simulation_dir(simulation_id)
+        config_path = os.path.join(sim_dir, "simulation_config.json")
+        with _config_lock(simulation_id):
+            with open(config_path, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            time_config = config.setdefault("time_config", {})
+            if (
+                time_config.get("total_simulation_hours") == fixed_time[0]
+                and time_config.get("minutes_per_round") == fixed_time[1]
+            ):
+                return
+            time_config["total_simulation_hours"] = fixed_time[0]
+            time_config["minutes_per_round"] = fixed_time[1]
+            fd, tmp_path = tempfile.mkstemp(dir=sim_dir, prefix=".config-", suffix=".json")
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(config, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, config_path)
+            except BaseException:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
+
     def get_run_instructions(self, simulation_id: str) -> Dict[str, str]:
         """获取运行说明"""
         sim_dir = self._get_simulation_dir(simulation_id)

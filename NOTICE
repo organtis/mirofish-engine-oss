@@ -1,0 +1,242 @@
+MiroFish engine (Mirai app fork)
+================================
+
+This is a modified version of MiroFish, used as the simulation engine of the Mirai
+app. Mirai app fork, 2026-11-27: this NOTICE file added.
+
+License
+-------
+
+This program is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0); the full text is in LICENSE. It is distributed WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+license for details. Users who interact with a modified version over a network are
+entitled to its Corresponding Source (section 13 of the license).
+
+Upstream: MiroFish
+------------------
+
+  Project:  MiroFish (authors listed as "MiroFish Team")
+  Source:   https://github.com/666ghj/MiroFish
+  Base:     upstream commit 7657031ac01184afe2cb220f5ee3545573b5e843 (2026-10-02)
+  License:  AGPL-3.0 (LICENSE, unchanged)
+
+Upstream copyright and license notices are kept unchanged. The changes made in this fork
+are summarised in MODIFICATIONS.md, and each modified file carries a dated
+"Mirai app fork" note.
+
+OASIS (CAMEL-AI)
+----------------
+
+The simulation runs on OASIS (Open Agent Social Interaction Simulations) and the CAMEL
+agent framework, both by CAMEL-AI.org, used as unmodified Python packages
+(camel-oasis 0.2.5, camel-ai 0.2.78). Their notice, as shipped with the packages:
+
+  Copyright 2023 @ CAMEL-AI.org. All Rights Reserved.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+
+  Source: https://github.com/camel-ai/oasis and https://github.com/camel-ai/camel
+
+Python dependencies
+-------------------
+
+Every package pinned in backend/uv.lock, with the licence its installed package metadata
+declares (License-Expression, else the License field, else the licence classifiers).
+Where the metadata has no licence name, the entry says where the value was read from.
+UNKNOWN means the licence could not be read from installed metadata (the package is not
+installed in the environment this list was generated from) and has not been guessed.
+Two torch builds are locked: 2.9.1 (platforms other than Linux) and 2.9.1+cpu (Linux, from the
+PyTorch CPU index). Each package's own licence text ships inside the package. This list
+covers the Python backend only; the upstream frontend (frontend/, package-lock.json) is
+unchanged and not part of the engine image.
+
+Runtime (installed by uv sync --no-dev, as in the engine image; platform markers apply): 135 packages
+
+  aiofiles                   25.1.0       Apache-2.0
+  annotated-types            0.7.0        MIT License (classifier)
+  anyio                      4.12.0       MIT
+  astor                      0.8.1        BSD-3-Clause
+  attrs                      25.4.0       MIT
+  backoff                    2.2.1        MIT
+  beautifulsoup4             4.14.3       MIT License
+  blinker                    1.9.0        MIT License (classifier)
+  cairocffi                  1.7.1        BSD License (classifier)
+  camel-ai                   0.2.78       Apache-2.0
+  camel-oasis                0.2.5        Apache-2.0
+  certifi                    2025.11.12   MPL-2.0
+  cffi                       2.0.0        MIT
+  cfgv                       3.5.0        MIT
+  chardet                    5.2.0        LGPL [classifier: GNU Lesser General Public License v2 or later (LGPLv2+)]
+  charset-normalizer         3.4.4        MIT
+  click                      8.3.1        BSD-3-Clause
+  colorama                   0.4.6        BSD License (classifier)
+  cryptography               46.0.3       Apache-2.0 OR BSD-3-Clause
+  dataclasses-json           0.6.7        MIT
+  defusedxml                 0.7.1        PSFL
+  distlib                    0.4.0        PSF-2.0
+  distro                     1.9.0        Apache License, Version 2.0
+  docstring-parser           0.17.0       MIT
+  emoji                      2.15.0       BSD License (classifier)
+  filelock                   3.20.1       Unlicense
+  filetype                   1.2.0        MIT
+  flask                      3.1.2        BSD-3-Clause
+  flask-cors                 6.0.2        MIT
+  fsspec                     2025.12.0    BSD-3-Clause
+  gunicorn                   23.0.0       MIT
+  h11                        0.16.0       MIT
+  hf-xet                     1.2.0        Apache-2.0
+  httpcore                   1.0.9        BSD-3-Clause
+  httpx                      0.28.1       BSD-3-Clause
+  httpx-sse                  0.4.3        MIT
+  huggingface-hub            0.36.0       Apache [classifier: Apache Software License]
+  identify                   2.6.15       MIT
+  idna                       3.11         BSD-3-Clause
+  igraph                     0.11.6       GNU General Public License (GPL); LICENSE file: GPL-2.0-or-later
+  iniconfig                  2.3.0        MIT
+  itsdangerous               2.2.0        BSD License (classifier)
+  jinja2                     3.1.6        BSD License (classifier)
+  jiter                      0.12.0       MIT License (classifier)
+  joblib                     1.5.3        BSD-3-Clause
+  jsonschema                 4.25.1       MIT
+  jsonschema-path            0.3.4        Apache-2.0
+  jsonschema-specifications  2025.9.1     MIT
+  langdetect                 1.0.9        MIT
+  lazy-object-proxy          1.12.0       BSD-2-Clause
+  lxml                       6.0.2        BSD-3-Clause
+  markupsafe                 3.0.3        BSD-3-Clause
+  marshmallow                3.26.1       MIT License (classifier)
+  mcp                        1.24.0       MIT
+  mpmath                     1.3.0        BSD [classifier: BSD License]
+  mypy-extensions            1.1.0        MIT
+  neo4j                      5.23.0       Apache License, Version 2.0
+  networkx                   3.6.1        BSD-3-Clause
+  nltk                       3.10.0       Apache License, Version 2.0
+  nodeenv                    1.9.1        BSD [classifier: BSD License]
+  numpy                      2.3.5        BSD License (classifier)
+  oauthlib                   3.3.1        BSD-3-Clause
+  openai                     1.109.1      Apache-2.0
+  openapi-schema-validator   0.6.3        BSD-3-Clause
+  openapi-spec-validator     0.7.1        Apache-2.0
+  packaging                  25.0         Apache Software License / BSD License (classifier)
+  pandas                     2.2.2        BSD License (classifier)
+  pathable                   0.4.4        Apache-2.0
+  pillow                     10.3.0       HPND
+  platformdirs               4.5.1        MIT
+  pluggy                     1.6.0        MIT
+  prance                     23.6.21.0    MITNFA [classifier: MIT License]
+  pre-commit                 3.7.1        MIT
+  psutil                     5.9.8        BSD-3-Clause
+  pycparser                  2.23         BSD-3-Clause
+  pydantic                   2.12.5       MIT
+  pydantic-core              2.41.5       MIT
+  pydantic-settings          2.12.0       MIT
+  pyjwt                      2.10.1       MIT
+  pymupdf                    1.26.7       Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License
+  pypdf                      6.4.2        BSD-3-Clause
+  pytest                     8.2.0        MIT
+  pytest-asyncio             0.23.6       Apache 2.0
+  python-dateutil            2.9.0.post0  Dual License [classifier: BSD License / Apache Software License]
+  python-dotenv              1.2.1        BSD-3-Clause
+  python-iso639              2025.11.16   Apache 2.0
+  python-magic               0.4.27       MIT
+  python-multipart           0.0.21       Apache-2.0
+  pytz                       2025.2       MIT
+  pywin32                    311          UNKNOWN
+  pyyaml                     6.0.3        MIT
+  rapidfuzz                  3.14.3       MIT
+  referencing                0.36.2       MIT
+  regex                      2025.11.3    Apache-2.0 AND CNRI-Python
+  requests                   2.32.5       Apache-2.0
+  requests-oauthlib          2.0.0        ISC
+  requests-toolbelt          1.0.0        Apache 2.0
+  rfc3339-validator          0.1.4        MIT license
+  rpds-py                    0.30.0       MIT
+  ruamel-yaml                0.18.17      MIT
+  ruamel-yaml-clib           0.2.15       MIT
+  safetensors                0.7.0        Apache Software License (classifier)
+  scikit-learn               1.8.0        BSD-3-Clause
+  scipy                      1.16.3       BSD License (classifier)
+  sentence-transformers      3.0.0        Apache License 2.0
+  setuptools                 80.9.0       UNKNOWN
+  six                        1.17.0       MIT
+  slack-sdk                  3.31.0       MIT
+  sniffio                    1.3.1        MIT OR Apache-2.0
+  soupsieve                  2.8          MIT
+  sse-starlette              3.0.4        BSD-3-Clause
+  starlette                  0.50.0       BSD-3-Clause
+  sympy                      1.14.0       BSD [classifier: BSD License]
+  tabulate                   0.9.0        MIT
+  texttable                  1.7.0        MIT
+  threadpoolctl              3.6.0        BSD-3-Clause
+  tiktoken                   0.7.0        MIT License (licence text in metadata)
+  tokenizers                 0.22.1       Apache Software License (classifier)
+  torch                      2.9.1        BSD-3-Clause
+  torch                      2.9.1+cpu    BSD-3-Clause (read from the 2.9.1 wheel)
+  tqdm                       4.67.1       MPL-2.0 AND MIT
+  transformers               4.57.3       Apache 2.0 License
+  typing-extensions          4.15.0       PSF-2.0
+  typing-inspect             0.9.0        MIT
+  typing-inspection          0.4.2        MIT
+  tzdata                     2025.3       Apache-2.0
+  unstructured               0.13.7       Apache-2.0
+  unstructured-client        0.42.6       MIT
+  urllib3                    2.6.2        MIT
+  uvicorn                    0.38.0       BSD-3-Clause
+  virtualenv                 20.35.4      MIT
+  websockets                 15.0.1       BSD-3-Clause
+  werkzeug                   3.1.4        BSD-3-Clause
+  wrapt                      2.0.1        BSD-style, 2 clauses (licence text in metadata; no name given)
+  zep-cloud                  3.25.0       Apache-2.0 (LICENSE file; no licence field in metadata)
+
+Development tool (dependency group "dev"; not in the image): 1 package
+
+  ruff  0.17.5  MIT
+
+Optional "dev" extra (not installed by default; not in the image): 35 packages
+
+  appnope              0.1.4   UNKNOWN
+  asttokens            3.0.1   UNKNOWN
+  backcall             0.2.0   UNKNOWN
+  bleach               6.3.0   UNKNOWN
+  decorator            5.2.1   UNKNOWN
+  docopt               0.6.2   UNKNOWN
+  executing            2.2.1   UNKNOWN
+  fastjsonschema       2.21.2  UNKNOWN
+  ipython              8.12.3  UNKNOWN
+  jedi                 0.19.2  UNKNOWN
+  jupyter-client       8.7.0   UNKNOWN
+  jupyter-core         5.9.1   UNKNOWN
+  jupyterlab-pygments  0.3.0   UNKNOWN
+  matplotlib-inline    0.2.1   UNKNOWN
+  mistune              3.1.4   UNKNOWN
+  nbclient             0.10.2  UNKNOWN
+  nbconvert            7.16.6  UNKNOWN
+  nbformat             5.10.4  UNKNOWN
+  pandocfilters        1.5.1   UNKNOWN
+  parso                0.8.5   UNKNOWN
+  pexpect              4.9.0   UNKNOWN
+  pickleshare          0.7.5   UNKNOWN
+  pipreqs              0.5.0   UNKNOWN
+  prompt-toolkit       3.0.52  UNKNOWN
+  ptyprocess           0.7.0   UNKNOWN
+  pure-eval            0.2.3   UNKNOWN
+  pygments             2.19.2  UNKNOWN
+  pyzmq                27.1.0  UNKNOWN
+  stack-data           0.6.3   UNKNOWN
+  tinycss2             1.4.0   UNKNOWN
+  tornado              6.5.4   UNKNOWN
+  traitlets            5.14.3  UNKNOWN
+  wcwidth              0.2.14  UNKNOWN
+  webencodings         0.5.1   UNKNOWN
+  yarg                 0.1.9   UNKNOWN

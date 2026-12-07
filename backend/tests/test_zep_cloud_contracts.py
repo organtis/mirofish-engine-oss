@@ -393,6 +393,9 @@ def test_batch_wait_validates_terminal_items_and_opaque_zero_cursor():
         "episode-2",
     ]
     assert [call["cursor"] for call in list_calls] == [None, 0]
+    # Mirai app fork, 2026-11-17: the batch wait also records whether episode order
+    # was verified.
+    assert builder.last_batch_order_verified is True, "indexes 0 and 1: positions can be trusted"
 
 
 @pytest.mark.parametrize("status", ["partial", "failed", "invalid", "canceled"])

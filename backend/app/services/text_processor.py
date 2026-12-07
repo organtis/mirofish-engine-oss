@@ -2,7 +2,8 @@
 文本处理服务
 """
 
-from typing import List, Optional
+# Mirai app fork, 2026-11-17: unused import removed (Ruff); no behaviour change.
+from typing import List
 from ..utils.file_parser import FileParser, split_text_into_chunks
 
 
